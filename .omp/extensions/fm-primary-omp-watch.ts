@@ -289,44 +289,34 @@ export default function (api: ExtensionAPI) {
       "Call this once after session start; continuity is extension-owned after the first arm. " +
       repairOnlyHint,
     parameters: Type.Object({}),
-    async handler(_params) {
+    execute() {
       const lock = lockOwnership();
       if (lock === "missing") {
         return {
-          content: "no-firstmate-lock",
-          details: {
-            kind: "missing-lock",
-            message: "No live firstmate session holds the fleet lock. Run bin/fm-session-start.sh to reclaim it, then call fm_watch_arm_omp again.",
-          },
+          content: [{ type: "text" as const, text: "watcher: not armed - no live session holds the lock; run bin/fm-session-start.sh to reclaim it, then call fm_watch_arm_omp to re-arm" }],
+          details: { ok: false, message: "no lock" },
         };
       }
       if (lock === "other") {
         return {
-          content: "other-session-owns-lock",
-          details: {
-            kind: "lock-held",
-            message: "Another firstmate session holds the fleet lock. This session is read-only.",
-          },
+          content: [{ type: "text" as const, text: "watcher: read-only - session lock is held by another firstmate session" }],
+          details: { ok: false, message: "other session" },
         };
       }
+
+      markLoaded();
 
       if (child && !stopping) {
         return {
-          content: "watcher: unchanged",
-          details: {
-            kind: "already-armed",
-            message: "A watcher arm is already running. Continuity is extension-owned.",
-          },
+          content: [{ type: "text" as const, text: `watcher: unchanged - omp extension already owns an arm child; no manual re-arm needed; ${repairOnlyHint}` }],
+          details: { ok: true, message: "already armed" },
         };
       }
 
-      if (retryFailures > retryLimit) {
+      if (retryTimer) {
         return {
-          content: `watcher: retry-exhausted (${retryFailures} failures)`,
-          details: {
-            kind: "retry-exhausted",
-            message: "Watcher arm retries exhausted. Restart omp with both extensions loaded.",
-          },
+          content: [{ type: "text" as const, text: `watcher: unchanged - omp extension already owns a scheduled continuity retry; no manual re-arm needed; ${repairOnlyHint}` }],
+          details: { ok: true, message: "retry scheduled" },
         };
       }
 
@@ -335,29 +325,10 @@ export default function (api: ExtensionAPI) {
       const result = startArm();
       child = result.child;
 
-      const ready = await waitForReadiness(result.child);
-      if (!ready) {
-        return {
-          content: `watcher: FAILED - arm not ready within ${armReadyTimeoutMs}ms`,
-          details: {
-            kind: "arm-timeout",
-            message: `Arm script did not confirm a live watcher within ${armReadyTimeoutMs}ms.`,
-          },
-        };
-      }
-
-      // Block until the arm child closes (watcher found a wake).
-      await result.close;
-
       return {
-        content: "watcher cycle completed — wake delivered via followUp message",
-        details: {
-          kind: "cycle-complete",
-          message: "The watcher arm cycle completed. Handle the followUp wake message.",
-        },
+        content: [{ type: "text" as const, text: "watcher: started - omp extension arm child spawned; watcher cycle is live" }],
+        details: { ok: true, message: "started" },
       };
     },
   });
-
-  markLoaded();
 }
