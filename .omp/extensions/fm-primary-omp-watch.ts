@@ -290,21 +290,8 @@ export default function (api: ExtensionAPI) {
       repairOnlyHint,
     parameters: Type.Object({}),
     execute() {
-      const lock = lockOwnership();
-      if (lock === "missing") {
-        return {
-          content: [{ type: "text" as const, text: "watcher: not armed - no live session holds the lock; run bin/fm-session-start.sh to reclaim it, then call fm_watch_arm_omp to re-arm" }],
-          details: { ok: false, message: "no lock" },
-        };
-      }
-      if (lock === "other") {
-        return {
-          content: [{ type: "text" as const, text: "watcher: read-only - session lock is held by another firstmate session" }],
-          details: { ok: false, message: "other session" },
-        };
-      }
-
       markLoaded();
+
 
       if (child && !stopping) {
         return {
