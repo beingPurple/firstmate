@@ -345,11 +345,8 @@ Likely follows the pi pattern: first run in a not-yet-trusted directory shows a 
 No regex change needed — `BUSY_REGEX` and `FM_TMUX_BUSY_REGEX_DEFAULT` already contain `Working\.\.\.`.
 
 **Agent-process classification:** omp runs as a `bun` process.
-`fm_backend_tmux_agent_alive` returns `unknown` for bare `bun` processes, the same safe pattern as pi's `node` — secondmate-liveness sweeps treat `unknown` as "not confirmed dead" and do not respawn.
+**Session-start nudge:** extension-based; the turn-end guard listens for `session_start` and injects a `firstmate-sessionstart-nudge` message via `sendMessage`. Not yet empirically verified (2026-07-23).
 
-**Effort flag:** `--thinking <off|minimal|low|medium|high|xhigh|max>`, same as pi.
-Verified 2026-07-23: `omp --print --model deepseek/deepseek-v4-pro --thinking max 'Reply with exactly: OK'` output was `Working...` then `OK`.
+**Turn-end guard:** extension-based; the tracked `.omp/extensions/fm-primary-turnend-guard.ts` listens for `agent_settled`, runs `bin/fm-turnend-guard.sh`, and injects `sendUserMessage(..., { deliverAs: "followUp" })` on exit 2. Same architecture as Pi. Not yet empirically verified (2026-07-23).
 
-**Session-start nudge:** not yet verified.
-**Turn-end hook:** not yet verified.
-The primary-session guard and watcher supervision are not yet wired for omp primaries.
+**Primary watcher supervision:** extension-based; the tracked `.omp/extensions/fm-primary-omp-watch.ts` registers a `fm_watch_arm_omp` tool that spawns `bin/fm-watch-arm.sh` as a foreground blocking child. The tool blocks until the watcher exits with an actionable wake; wake delivery uses `sendUserMessage(..., { deliverAs: "followUp" })`. Continuity is extension-owned. The companion turn-end guard extension also wires the PreToolUse seatbelt via `tool_call` listener. Both extensions must be loaded with `-e .omp/extensions/fm-primary-turnend-guard.ts -e .omp/extensions/fm-primary-omp-watch.ts` at launch. Not yet empirically verified in a live E2E test (2026-07-23).
