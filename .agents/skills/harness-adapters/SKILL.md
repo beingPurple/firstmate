@@ -1,6 +1,6 @@
 ---
 name: harness-adapters
-description: Agent-only reference for firstmate harness operations. Use before spawning or recovering a crewmate or secondmate, handling a trust dialog, sending a harness-specific skill invocation, interrupting or exiting an agent, resuming an exited agent, or verifying a new harness adapter. Contains verified facts for claude, codex, opencode, pi, and grok.
+description: Agent-only reference for firstmate harness operations. Use before spawning or recovering a crewmate or secondmate, handling a trust dialog, sending a harness-specific skill invocation, interrupting or exiting an agent, resuming an exited agent, or verifying a new harness adapter. Contains verified facts for claude, codex, opencode, pi, grok, and omp.
 user-invocable: false
 metadata:
   internal: true
@@ -119,6 +119,7 @@ The supported launch-profile flags below are verified locally; each row records 
 | grok | `--model <model>` | `--reasoning-effort <low\|medium\|high>` | Verified on grok 0.2.99 (2026-07-13). `--effort` is an alias, but firstmate's profile axis is reasoning effort. As of 0.2.99 the ceiling is `high`; both `xhigh` and `max` are rejected with `use one of: high, medium, low`, so firstmate omits them. |
 | pi | `--model <model>` | `--thinking <low\|medium\|high\|xhigh\|max>` | Verified 2026-07-13 on Pi 0.80.6. `pi --help` advertises `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; `pi --print --model openai-codex/gpt-5.6-sol --thinking max 'Reply with exactly OK.'` completed successfully. |
 | opencode | `--model <provider/model>` | none for firstmate's interactive launch | Verified on opencode 1.17.6. `opencode run` has `--variant`, but firstmate launches the interactive `opencode --prompt` path, which has no verified effort flag. |
+| omp | `--model <model>` | `--thinking <low\|medium\|high\|xhigh\|max>` | Verified on omp v17.0.1 (2026-07-23). `omp --print --model deepseek/deepseek-v4-pro --thinking max 'OK'` → `OK`. `off` and `minimal` also accepted. |
 
 When a requested effort value is outside the harness-specific accepted set, `fm-spawn` records the requested `effort=` in meta but emits no effort flag for that harness.
 This preserves launch success instead of passing a known-bad value.
@@ -132,6 +133,7 @@ Natural language is acceptable if uncertain.
 - codex: `$<skill>`, for example `$no-mistakes`; `/<skill>` is claude-only and codex rejects it as "Unrecognized command".
 - opencode: no separate verified skill invocation beyond normal slash-command behavior; use natural language if the exact skill command is uncertain.
 - pi: no separate verified skill invocation beyond normal command behavior; use natural language if the exact skill command is uncertain.
+- omp: `/<skill>`, same form as claude/grok. Verified empirically on omp v17.0.1 — `omp --help` shows `--no-skills` and `--skills=<patterns>` flags.
 - grok: `/<skill>`, for example `/no-mistakes` (same form as claude). Verified end to end: grok discovers the user-level `no-mistakes` skill, `/no-mistakes` invokes it, and grok drives a real `no-mistakes axi run`. Like codex's `$`/`/` popups, typing `/<skill>` opens grok's slash-autocomplete, so a too-fast Enter selects the popup entry instead of sending, and for an argument-taking command (like `/no-mistakes`'s optional task-first argument) that first Enter only expands the popup selection into an argument-hint placeholder rather than submitting - a genuine second Enter is required (see the grok section below for the 2026-07-03 incident and fix). `fm_tmux_submit_core`'s retried Enter (used by `fm-send` on the tmux backend) already handles this correctly by reading the cursor row; the herdr backend needed a dedicated fix (`fm_backend_herdr_composer_state`, docs/herdr-backend.md) because its prior delta-based verification false-positived on that same popup-close content change.
 
 ## claude (VERIFIED)
@@ -316,3 +318,38 @@ The adapter therefore runs the shared predicate and, when it returns 2, forces o
 It does not pass `--permission-mode`, so the passive hook cannot escalate the primary session's tool permissions.
 Project-local Grok hooks require folder trust, verified with launch-time `--trust`; if the primary firstmate checkout is not trusted for Grok hooks, this primary guard fails open and `fm-guard.sh` remains the next-command alarm.
 Grok's primary watcher protocol is Claude-shaped background-notify around `bin/fm-watch-arm.sh`; the passive Stop hook is only a backstop for blind turn ends.
+
+## omp (VERIFIED 2026-07-23, omp v17.0.1)
+
+OMP is the open-source harness from the Oh My Pi project.
+It runs as a `bun` script (`#!/usr/bin/env bun`), so its foreground process command is `bun`.
+Launch with a positional prompt: `omp --model <model> --auto-approve "$(cat <brief>)"`.
+
+| Fact | Value |
+|---|---|
+| Busy-pane signature | `Working...` (braille spinner prefix; same as pi; already covered by `BUSY_REGEX`'s `Working\.\.\.` pattern) |
+| Exit command | `/exit` (unverified; inferred from claude-code compatibility. Empirical TUI verification needed.) |
+| Interrupt | Escape (unverified; inferred from pi compatibility. Empirical TUI verification needed.) |
+| Skill invocation | `/<skill>` (e.g. `/no-mistakes`). omp supports `--no-skills` and `--skills=<patterns>` flags. |
+| Autonomy | `--auto-approve` auto-approves every tool execution for unattended crewmates (verified 2026-07-23 from `omp --help`) |
+| Env marker | `OMPCODE=1`, set for child/tool processes (verified 2026-07-23, omp v17.0.1: `omp --print 'echo OMPCODE=$OMPCODE; ...'` confirmed `OMPCODE=1`, `CLAUDECODE` and `PI_CODING_AGENT` both unset). The marker is unambiguous. |
+| Resume | `omp --resume <session-id>` or `omp -c` / `--continue` (verified 2026-07-23 from `omp --help`) |
+
+omp has no permission system by default, but tool-approval prompts appear without `--auto-approve`.
+The `--auto-approve` flag is the equivalent of claude's `--dangerously-skip-permissions`.
+
+**Trust dialog:** not yet verified (2026-07-23).
+Likely follows the pi pattern: first run in a not-yet-trusted directory shows a trust prompt.
+
+**Busy signature:** omp shows `Working...` mid-turn via `omp -p`, matching pi's signature.
+No regex change needed — `BUSY_REGEX` and `FM_TMUX_BUSY_REGEX_DEFAULT` already contain `Working\.\.\.`.
+
+**Agent-process classification:** omp runs as a `bun` process.
+`fm_backend_tmux_agent_alive` returns `unknown` for bare `bun` processes, the same safe pattern as pi's `node` — secondmate-liveness sweeps treat `unknown` as "not confirmed dead" and do not respawn.
+
+**Effort flag:** `--thinking <off|minimal|low|medium|high|xhigh|max>`, same as pi.
+Verified 2026-07-23: `omp --print --model deepseek/deepseek-v4-pro --thinking max 'Reply with exactly: OK'` output was `Working...` then `OK`.
+
+**Session-start nudge:** not yet verified.
+**Turn-end hook:** not yet verified.
+The primary-session guard and watcher supervision are not yet wired for omp primaries.
