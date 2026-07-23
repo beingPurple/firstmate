@@ -1670,17 +1670,21 @@ EOF
 #     transition landing partway through a window is still caught before this
 #     loop gives up and sends a needless extra Enter.
 #   - Instant round-trip (a turn starts AND returns to idle between two
-#     polls): unavoidable in the absolute, but bounded by how tightly polls
-#     are packed into the budget; real claude/codex measured first-working
-#     at 90-490ms, comfortably inside a several-hundred-ms, multiply-sampled
-#     window, so this has not been observed in practice. On the (unobserved)
-#     residual chance it happens, the verdict is "pending" and the caller
-#     never retypes - only re-sends Enter, which lands on an already-empty
-#     composer and is a no-op, not a duplicate delivery of <text> (see
-#     fm-send.sh/fm-supervise-daemon.sh: retyping only happens if a caller
-#     re-invokes this function from scratch with the same text after seeing
-#     an error, which is a human/escalation decision, not an automatic
-#     retry).
+#     polls): bounded by how tightly polls are packed into the budget. On
+#     the (unobserved) residual chance it happens, the verdict is "idle"
+#     and the caller never retypes - only re-sends Enter, which lands on
+#     an already-empty composer and is a no-op, not a duplicate delivery
+#     of <text>.
+#   - Busy-queued Enter (observed with opencode 1.18.4+): when the agent is
+#     mid-turn, some harnesses accept Enter as a "send when the turn ends"
+#     keystroke but do NOT clear the composer until the turn finishes. The
+#     composer reads "pending" on every retry even though the message was
+#     accepted. After exhausting retries, this function checks whether the
+#     agent is busy (working or blocked): a busy pane means the Enter was
+#     accepted and queued (report empty so the caller does not re-send),
+#     while an idle pane keeps pending as a genuine swallow. Mirrors the
+#     tmux backend's busy-queued Enter fallback
+#     (bin/fm-tmux-lib.sh:fm_tmux_submit_enter_core).
 # Echoes empty|pending|unknown|send-failed, the SAME vocabulary fm-send.sh
 # already branches on for tmux ("empty" means "confirmed submitted" for every
 # backend; how each backend confirms it is an internal decision - herdr's is
@@ -1708,8 +1712,17 @@ fm_backend_herdr_send_text_submit() {  # <target> <text> <retries> <enter-sleep>
       unknown) printf 'unknown'; return 0 ;;
     esac
     i=$((i + 1))
-    [ "$i" -lt "$retries" ] || { printf 'pending'; return 0; }
+    [ "$i" -lt "$retries" ] || break
   done
+  # Retries exhausted with no positive confirmation. A busy agent
+  # (working or blocked) accepted the Enter and queued it for
+  # processing when the current turn ends. Treat as submitted so the
+  # caller does not re-send. Mirrors the tmux backend's busy-queued
+  # Enter fallback (bin/fm-tmux-lib.sh:fm_tmux_submit_enter_core).
+  case "$(fm_backend_herdr_agent_status_raw "$FM_BACKEND_HERDR_SESSION" "$FM_BACKEND_HERDR_PANE")" in
+    working|blocked) printf 'empty' ;;
+    *) printf 'pending' ;;
+  esac
 }
 
 # fm_backend_herdr_kill: remove the task's pane, best-effort (mirrors
