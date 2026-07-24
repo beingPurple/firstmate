@@ -87,7 +87,7 @@ function runGuard(): Promise<{ code: number; stderr: string }> {
 
 function runChecker(script: string, command: string): Promise<{ code: number; stderr: string }> {
   return new Promise((resolveCheck) => {
-    const checker = spawn(`${fmHome}/bin/${script}`, [command], {
+    const checker = spawn(`${fmHome}/bin/${script}`, ["--command", command], {
       cwd: fmHome,
       stdio: ["ignore", "pipe", "pipe"],
       env: { ...process.env, FM_HOME: fmHome },
