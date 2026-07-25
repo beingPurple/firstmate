@@ -408,3 +408,7 @@ test_omp_retry_exhaustion_clears_child
 test_omp_liveness_probe_rejects_dead_child
 test_omp_session_restart_resets_state
 test_omp_live_child_noop_works
+
+echo ""
+echo "--- Results ---"
+if [ "${failures:-0}" -eq 0 ]; then echo "All tests passed."; else echo "${failures} test(s) failed."; exit 1; fi
