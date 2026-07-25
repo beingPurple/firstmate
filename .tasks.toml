@@ -1,3 +1,7 @@
+# Legacy tasks-axi markdown backend config.
+# This home now uses Linear (config/backlog-backend=linear).
+# Retained for compatibility if the backend is switched back to tasks-axi.
+
 backend = "markdown"
 
 [markdown]

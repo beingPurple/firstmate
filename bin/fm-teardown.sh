@@ -403,7 +403,9 @@ work_is_landed() {
 backlog_refresh_reminder() {
   local pr done_cmd report_path
   [ "$KIND" = secondmate ] && return 0
-  if fm_tasks_axi_backend_available "$CONFIG"; then
+  if fm_linear_backend_available "$CONFIG" 2>/dev/null; then
+    printf '%s\n' "Backlog: $ID just finished. Mark done: bin/fm-linear.sh status <linear-id> done, then verify at https://linear.app/xandria-wiki/board"
+  elif fm_tasks_axi_backend_available "$CONFIG"; then
     case "$KIND" in
       scout)
         report_path="data/$ID/report.md"

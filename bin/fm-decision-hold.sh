@@ -453,6 +453,11 @@ command_resolve() {
   printf 'resolved: %s -> %s\n' "$id" "$routed"
 }
 
+if fm_linear_backend_available "$CONFIG" 2>/dev/null; then
+  printf 'decision-hold: linear backend does not support structured captain holds yet. Use Linear GUI to hold/unhold issues.\n' >&2
+  exit 1
+fi
+
 case "${1:-}" in
   id) shift; command_id "$@" ;;
   hold) shift; command_hold "$@" ;;

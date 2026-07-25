@@ -77,9 +77,9 @@
 # this script prints only backlog section headings and item title lines, so
 # title-line hold and blocked-by metadata remain visible while indented bodies
 # stay out of the startup digest.
-# Full bodies are targeted follow-up only: `tasks-axi show <id> --full` when
-# compatible tasks-axi is available, or `data/backlog.md` when the file body is
-# truly needed.
+# Full bodies are targeted follow-up only: `fm-linear.sh get <id>` when
+# linear backend is active, `tasks-axi show <id> --full` when compatible
+# tasks-axi is available, or the Linear GUI when a visual read is needed.
 #
 # Usage: fm-session-start.sh
 #   Prints the full ordered digest to stdout and always exits 0: this is a
@@ -133,7 +133,43 @@ print_file_or_absent() {
 }
 
 print_backlog_pointer() {
-  printf 'Full task bodies remain available on demand: tasks-axi show <id> --full when compatible tasks-axi is available, or data/backlog.md.\n'
+  if fm_linear_backend_available "$CONFIG" 2>/dev/null; then
+    printf 'Full task bodies: fm-linear.sh get <id>, or the Linear GUI at https://linear.app/xandria-wiki\n'
+  else
+    printf 'Full task bodies remain available on demand: tasks-axi show <id> --full when compatible tasks-axi is available, or data/backlog.md.\n'
+  fi
+}
+
+print_backlog_linear_compact() {
+  local out rc limit
+  limit="${FM_SESSION_START_BACKLOG_LIMIT:-$BACKLOG_LIMIT}"
+  printf 'compact backlog listing (Linear; max %s item(s))\n' "$limit"
+  out=$("$SCRIPT_DIR/fm-linear.sh" list 2>&1)
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    printf '%s\n' "$out" | python3 -c "
+import sys,json
+issues = json.load(sys.stdin)
+limit = int(sys.argv[1]) if len(sys.argv) > 1 else $limit
+active = [i for i in issues if i['state'] not in ('Done','Canceled','Duplicate')]
+for i in active[:limit]:
+    ident = i['identifier']
+    title = i['title'][:80]
+    state = i['state']
+    labels = ', '.join(i.get('labels',[]))
+    extra = f' [{labels}]' if labels else ''
+    print(f'  {ident:6s} [{state:11s}] {title}{extra}')
+total = len(issues)
+shown = min(len(active), limit)
+print(f'(shown {shown} of {total} Linear issue(s))')
+if len(active) > limit:
+    print(f'(truncated {len(active)-limit} active item(s); increase FM_SESSION_START_BACKLOG_LIMIT)')
+"
+  else
+    printf 'Linear listing failed; falling back.\n'
+    printf '%s\n' "$out"
+    print_backlog_manual_compact "$path" "Linear listing failed"
+  fi
 }
 
 print_backlog_manual_compact() {
@@ -194,6 +230,11 @@ print_backlog_compact() {
   subsection "$label"
   if [ -f "$path" ]; then
     if [ -s "$path" ]; then
+      if fm_linear_backend_available "$CONFIG" 2>/dev/null; then
+        print_backlog_linear_compact
+        print_backlog_pointer
+        return
+      fi
       if fm_tasks_axi_backend_available "$CONFIG"; then
         print_backlog_tasks_axi_compact "$path"
       elif fm_backlog_backend_manual "$CONFIG"; then

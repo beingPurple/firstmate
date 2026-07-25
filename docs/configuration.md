@@ -23,21 +23,32 @@ Wake, watcher, away-mode, and X-specific state mechanics remain with their named
 `AGENTS.md` retains the run-once and read-once operator rules, lock-refusal safety, installation consent, and direct-report recovery boundaries because those facts apply at every session start.
 Ordinary dead-direct-report recovery is owned by `stuck-crewmate-recovery`, while persistent-secondmate recovery is owned by `secondmate-provisioning`.
 
-## Backlog backend (.tasks.toml / config/backlog-backend)
+## Backlog backend (config/backlog-backend)
 
-The tracked `.tasks.toml` pins the default `tasks-axi` markdown backend to `data/backlog.md`, with `done_keep = 10` and an archive at `data/done-archive.md`.
-When the default backend is selected and compatible `tasks-axi` is on `PATH`, firstmate uses its verbs for routine backlog mutations.
-Secondmate handoffs are separate and unconditional: `fm-backlog-handoff.sh` keeps only its own fleet-level validation and always delegates the item move to `tasks-axi mv`, the single owner of the backlog format.
-It moves in-scope `## Queued` items only and refuses `## In flight` and historical `## Done` records, which stay with their home for pruning or archiving.
-Handoff item bodies must use at least two leading spaces, and the helper refuses a selected item with a single-space or tab-indented continuation rather than risk orphaning it.
-Because bootstrap requires `tasks-axi` on `PATH` on every profile, that delegation works fleet-wide, and the `config/backlog-backend=manual` knob governs firstmate's own hand-editing of its backlog, not this validated helper.
-Compatible means the shared bootstrap probe accepts `tasks-axi --version` as 0.1.1 or newer, `tasks-axi update --help` exposes `--archive-body`, and `tasks-axi mv --help` exposes `[<id>...]` for the atomic multi-ID move introduced in 0.2.2 and required by handoff delegation.
-That sentence is the single owner of the tasks-axi compatibility definition; every other document points here instead of restating the version gates.
-Bootstrap requires compatible `tasks-axi` on every profile; see "Toolchain" below for missing-tool reporting and silent default-backend behavior.
-Set the local, gitignored `config/backlog-backend` file to `manual` to force manual backlog editing and suppress the verbose `BOOTSTRAP_INFO: tasks-axi available` fact, not missing-tool reporting.
-Absent or `tasks-axi` selects the default tasks-axi backend.
-The file format is unchanged in both modes; tasks-axi and manual edits produce the same `## In flight`, `## Queued`, and `## Done` sections.
+`config/backlog-backend` selects the backlog provider: `linear` (default for this home since 2026-07-25), `tasks-axi` (compatibility), or `manual`.
+Absent falls through to `tasks-axi`.
+`bin/fm-tasks-axi-lib.sh` owns backend detection: `fm_backlog_backend_value`, `fm_linear_backend_available`, `fm_tasks_axi_backend_available`, and `fm_backlog_backend_manual`.
 
+### Linear (default)
+
+Requires `LINEAR_API_KEY` in the environment (firstmate's `.env`) and `bin/fm-linear.sh` on PATH.
+Bootstrap prints `BOOTSTRAP_INFO: linear backend active` when verbose.
+Issues live at `https://linear.app/xandria-wiki`.
+`bin/fm-linear.sh --help` owns the CLI contract: `ping`, `list`, `create`, `status`, `comment`, `get`.
+Session-start prints a compact listing from `fm-linear.sh list`.
+Teardown reminds to mark done via `fm-linear.sh status <id> done`.
+`fm-backlog-handoff.sh` and structured captain holds in `fm-decision-hold.sh` are not supported with linear; use the Linear GUI.
+
+### Tasks-axi (compatibility)
+
+The tracked `.tasks.toml` pins the tasks-axi markdown backend to `data/backlog.md`.
+Bootstrap requires compatible `tasks-axi` on PATH (0.1.1+, `--archive-body` in update help, `[<id>...]` multi-ID in mv help).
+`tasks-axi` owns compatibility: the sentence in the shared library `bin/fm-tasks-axi-lib.sh` is the single compatibility definition.
+
+### Manual
+
+Set `config/backlog-backend` to `manual` to force hand-editing of `data/backlog.md`.
+Suppresses `BOOTSTRAP_INFO: tasks-axi available`; missing-tool reporting still fires.
 ## Runtime backend (config/backend / FM_BACKEND)
 
 For spawn-capable adapters, the runtime session-provider backend controls where task windows/endpoints are created, captured, sent to, watched, and killed.

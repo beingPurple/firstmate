@@ -69,8 +69,45 @@ fm_backlog_backend_manual() {
   [ "$(fm_backlog_backend_value "$config_dir")" = manual ]
 }
 
+fm_linear_backend_available() {
+  local config_dir=$1
+  [ "$(fm_backlog_backend_value "$config_dir")" = linear ] || return 1
+  local helper="$SCRIPT_DIR/fm-linear.sh"
+  [ -x "$helper" ] || return 1
+  "$helper" ping >/dev/null 2>&1
+}
+
 fm_tasks_axi_backend_available() {
   local config_dir=$1
   fm_backlog_backend_manual "$config_dir" && return 1
   fm_tasks_axi_compatible
+}
+
+fm_backlog_done() {
+  local task_id=$1 note=${2:-}
+  local config_dir="${FM_HOME:-$HOME/.firstmate}/config"
+  if fm_linear_backend_available "$config_dir"; then
+    "$SCRIPT_DIR/fm-linear.sh" status "$task_id" done
+  else
+    tasks-axi done "$task_id" ${note:+--note "$note"} --file="$FM_HOME/data/backlog.md"
+  fi
+}
+
+fm_backlog_list() {
+  local config_dir="${FM_HOME:-$HOME/.firstmate}/config"
+  if fm_linear_backend_available "$config_dir"; then
+    "$SCRIPT_DIR/fm-linear.sh" list
+  else
+    tasks-axi list --file "$FM_HOME/data/backlog.md" --limit "${BACKLOG_LIMIT:-50}"
+  fi
+}
+
+fm_backlog_create() {
+  local title=$1 body=${2:-}
+  local config_dir="${FM_HOME:-$HOME/.firstmate}/config"
+  if fm_linear_backend_available "$config_dir"; then
+    "$SCRIPT_DIR/fm-linear.sh" create "$title" "$body"
+  else
+    tasks-axi add "$title" --file="$FM_HOME/data/backlog.md" ${body:+--body "$body"}
+  fi
 }
