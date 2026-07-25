@@ -445,7 +445,7 @@ launch_template() {
     # launch command - it is a Stop-event hook installed below (global hook +
     # per-task pointer), so the template is identical for ship/scout/secondmate.
     grok) printf '%s' 'grok --always-approve __MODELFLAG____EFFORTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
-    omp) printf '%s' 'omp --model "${FM_OMP_MODEL:-deepseek/deepseek-v4-pro}" --auto-approve "$(cat '"'"'__BRIEF__'"'"')"' ;;
+    omp) printf '%s' 'omp --model "${FM_OMP_MODEL:-deepseek/deepseek-v4-pro}" --auto-approve "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
     *) return 1 ;;
   esac
 }
