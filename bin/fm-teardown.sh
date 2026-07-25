@@ -123,6 +123,7 @@ META="$STATE/$ID.meta"
 WT=$(grep '^worktree=' "$META" | cut -d= -f2-)
 T=$(grep '^window=' "$META" | cut -d= -f2-)
 PROJ=$(grep '^project=' "$META" | cut -d= -f2-)
+LINEAR_ID=$(grep '^linear=' "$META" 2>/dev/null | cut -d= -f2-)
 BACKEND=$(fm_backend_of_meta "$META")
 if [ "$BACKEND" = orca ]; then
   T_ORCA=$(grep '^terminal=' "$META" | tail -1 | cut -d= -f2- || true)
@@ -402,9 +403,12 @@ work_is_landed() {
 
 backlog_refresh_reminder() {
   local pr done_cmd report_path
-  [ "$KIND" = secondmate ] && return 0
   if fm_linear_backend_available "$CONFIG" 2>/dev/null; then
-    printf '%s\n' "Backlog: $ID just finished. Mark done: bin/fm-linear.sh status <linear-id> done, then verify at https://linear.app/xandria-wiki/board"
+    if [ -n "${LINEAR_ID:-}" ]; then
+      "$SCRIPT_DIR/fm-linear.sh" status "$LINEAR_ID" done >/dev/null 2>&1 && printf 'Backlog: %s marked done in Linear\n' "$LINEAR_ID" || printf 'Backlog: %s done — Linear update failed (check fm-linear.sh status "%s" done)\n' "$LINEAR_ID" "$LINEAR_ID"
+    else
+      printf 'Backlog: %s just finished. Mark done: bin/fm-linear.sh status <linear-id> done, then verify at https://linear.app/xandria-wiki/board\n' "$ID"
+    fi
   elif fm_tasks_axi_backend_available "$CONFIG"; then
     case "$KIND" in
       scout)
