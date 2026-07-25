@@ -136,8 +136,13 @@ function startArm(predecessorPid?: string): { child: ChildProcess; readiness: Pr
 
   let stdout = "";
   let stderr = "";
+  let settled = false;
   armChild.stdout?.on("data", (d: Buffer) => { stdout += d.toString(); });
   armChild.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); });
+
+  const releaseChild = (): void => {
+    if (child === armChild) child = null;
+  };
 
   const readiness = new Promise<boolean>((resolveReady) => {
     const onLine = (chunk: string) => {
@@ -155,6 +160,8 @@ function startArm(predecessorPid?: string): { child: ChildProcess; readiness: Pr
 
   const close = new Promise<void>((resolveClose) => {
     armChild.on("close", (closeCode, closeSignal) => {
+      if (settled) return;
+      settled = true;
       const result = classifyClose(stdout, stderr, closeCode, closeSignal);
       if (child === armChild && !stopping) {
         if (result.kind === "actionable") {
@@ -163,8 +170,20 @@ function startArm(predecessorPid?: string): { child: ChildProcess; readiness: Pr
           void scheduleRetry(result.message, armChild.pid ? String(armChild.pid) : undefined);
         }
       }
+      releaseChild();
       resolveClose();
     });
+  });
+
+  armChild.on("error", (err) => {
+    if (settled) return;
+    settled = true;
+    releaseChild();
+    if (stopping) return;
+    void scheduleRetry(
+      `watcher: FAILED - omp extension arm child failed: ${err.message}`,
+      armChild.pid ? String(armChild.pid) : undefined,
+    );
   });
 
   armClose.set(armChild, close);
@@ -243,6 +262,7 @@ async function scheduleRetry(message: string, predecessorArmPid?: string): Promi
   if (stopping) return;
   retryFailures += 1;
   if (retryFailures > retryLimit) {
+    child = null;
     surfaceFailure(`watcher arm retry exhausted after ${retryFailures} failures: ${message}`);
     return;
   }
@@ -280,6 +300,13 @@ export default function (api: ExtensionAPI) {
     stopArm();
   });
 
+  api.on("session_start", () => {
+    markLoaded();
+    if (child && (!child.pid || !pidAlive(String(child.pid)))) {
+      child = null;
+    }
+  });
+
   // Register the fm_watch_arm_omp tool — the model calls this to arm supervision.
   api.registerTool({
     name: "fm_watch_arm_omp",
@@ -294,10 +321,13 @@ export default function (api: ExtensionAPI) {
 
 
       if (child && !stopping) {
-        return {
-          content: [{ type: "text" as const, text: `watcher: unchanged - omp extension already owns an arm child; no manual re-arm needed; ${repairOnlyHint}` }],
-          details: { ok: true, message: "already armed" },
-        };
+        if (!child.killed && child.pid && pidAlive(String(child.pid))) {
+          return {
+            content: [{ type: "text" as const, text: `watcher: unchanged - omp extension already owns an arm child; no manual re-arm needed; ${repairOnlyHint}` }],
+            details: { ok: true, message: "already armed" },
+          };
+        }
+        child = null;
       }
 
       if (retryTimer) {
