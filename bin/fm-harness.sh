@@ -28,14 +28,16 @@ FM_HOME="${FM_HOME:-${FM_ROOT_OVERRIDE:-$FM_ROOT}}"
 CONFIG="${FM_CONFIG_OVERRIDE:-$FM_HOME/config}"
 
 detect_own() {
+  # Layer 0: omp (Oh My Pi) sets CLAUDECODE=1 for tool compatibility but is
+  # its own harness. Check ancestry before CLAUDECODE would misidentify it.
+  _omp_pid=$$
+  for _omp_i in 1 2 3 4 5; do
+    _omp_comm=$(ps -o comm= -p "$_omp_pid" 2>/dev/null) || break
+    [ "$(basename "$_omp_comm")" = "omp" ] && { echo omp; return; }
+    _omp_pid=$(ps -o ppid= -p "$_omp_pid" 2>/dev/null | tr -d ' ')
+    [ -n "$_omp_pid" ] && [ "$_omp_pid" -gt 1 ] || break
+  done
   # Layer 1: environment markers for verified harnesses.
-  # Keep marker detection before ancestry detection as an explicit precedence rule.
-  # Only claude, pi, and grok set verified markers of their own; codex, opencode,
-  # and kimi are markerless, so a foreign marker retained in a terminal
-  # multiplexer's stored environment can silently misidentify one of them before
-  # ancestry is consulted. This is a precedence hazard, not evidence that
-  # CLAUDECODE inheritance into a kimi child was observed; it was not observed.
-  [ "${CLAUDECODE:-}" = "1" ] && { echo claude; return; }
   [ "${PI_CODING_AGENT:-}" = "true" ] && { echo pi; return; }
   # grok sets GROK_AGENT=1 for its child/tool processes (verified, grok 0.2.73).
   # It does NOT set CLAUDECODE despite being Claude-Code-compatible, so this marker
