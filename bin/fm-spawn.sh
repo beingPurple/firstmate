@@ -1507,6 +1507,7 @@ fi
 spawn_send_key "$T" Enter
 if [ -n "${LINEAR:-}" ] && fm_linear_backend_available "$CONFIG" 2>/dev/null; then
   "$SCRIPT_DIR/fm-linear.sh" status "$LINEAR" in_progress >/dev/null 2>&1 || true
+fi
 if [ "$HARNESS" = kimi ]; then
   if ! kimi_wait_for_ready; then
     kimi_spawn_fail "kimi did not show a verified ready signal before brief delivery"
