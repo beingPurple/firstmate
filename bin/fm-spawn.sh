@@ -100,6 +100,7 @@
 #                  written by this script; outside the worktree to avoid pi's trust gate)
 #     __PITURNEND__ absolute path to .pi/extensions/fm-primary-turnend-guard.ts in a pi secondmate home
 #     __PIWATCH__   absolute path to .pi/extensions/fm-primary-pi-watch.ts in a pi secondmate home
+#     __OMPWATCH__  absolute path to .omp/extensions/fm-primary-omp-watch.ts in an omp secondmate home
 #     __OPINPUT__   absolute path to the canonical operational-input encoder
 # Verified per-harness turn-end hooks are installed automatically where enabled; some live outside the worktree.
 # Kimi uses one surgically installed Firstmate region in $HOME/.kimi-code/config.toml,
@@ -443,12 +444,22 @@ launch_template() {
       ;;
     omp)
       # omp (Oh My Pi) is a Pi-compatible wrapper: same positional-prompt
-      # launch shape, same -e/--extension flag, and it auto-discovers the
-      # same .pi/extensions/*.ts files pi does (verified live, omp v17.0.9;
-      # see docs/supervision-protocols/omp.md and fm-session-start.sh's
-      # shared pi/omp extension-loading branch).
+      # launch shape and same -e/--extension flag, but its OWN auto-discovery
+      # directory is project-relative .omp/extensions/*.ts, NOT .pi/extensions/*.ts
+      # (verified live, omp v17.0.9; see docs/supervision-protocols/omp.md and
+      # fm-session-start.sh's dedicated omp extension-loading branch). A
+      # secondmate home carries its own .omp/extensions/fm-primary-omp-watch.ts,
+      # so its launch loads that omp-native watcher/turn-end extension explicitly
+      # via -e rather than relying on auto-discovery inside the launched pane.
+      # Ship/scout crewmates intentionally do NOT get the watcher extension: it
+      # self-arms the shared fleet watcher and is scoped to the primary/secondmate
+      # session that owns supervision, not to a supervised per-task crewmate;
+      # __OMPWATCH__ also resolves under $PROJ_ABS, which for ship/scout is the
+      # target project (no .omp/extensions/fm-primary-omp-watch.ts there at all),
+      # not firstmate's own home. Crewmates keep __PIEXT__, the per-task turn-end
+      # file already proven to load via omp's shared -e/--extension mechanism.
       if [ "$kind" = secondmate ]; then
-        printf '%s' 'omp __MODELFLAG____EFFORTFLAG__-e __PITURNEND__ -e __PIWATCH__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+        printf '%s' 'omp __MODELFLAG____EFFORTFLAG__-e __OMPWATCH__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
       else
         printf '%s' 'omp __MODELFLAG____EFFORTFLAG__-e __PIEXT__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
       fi
@@ -1487,6 +1498,7 @@ sq_turnend=$(shell_quote "$TURNEND")
 sq_piext=$(shell_quote "$STATE/$ID.pi-ext.ts")
 sq_piturnend=$(shell_quote "$PROJ_ABS/.pi/extensions/fm-primary-turnend-guard.ts")
 sq_piwatch=$(shell_quote "$PROJ_ABS/.pi/extensions/fm-primary-pi-watch.ts")
+sq_ompwatch=$(shell_quote "$PROJ_ABS/.omp/extensions/fm-primary-omp-watch.ts")
 sq_opinput=$(shell_quote "$FM_ROOT/bin/fm-operational-input.sh")
 MODELFLAG=$(model_flag_for_harness "$HARNESS" "$MODEL")
 EFFORTFLAG=$(effort_flag_for_harness "$HARNESS" "$EFFORT")
@@ -1497,6 +1509,7 @@ LAUNCH=${LAUNCH//__TURNEND__/$sq_turnend}
 LAUNCH=${LAUNCH//__PIEXT__/$sq_piext}
 LAUNCH=${LAUNCH//__PITURNEND__/$sq_piturnend}
 LAUNCH=${LAUNCH//__PIWATCH__/$sq_piwatch}
+LAUNCH=${LAUNCH//__OMPWATCH__/$sq_ompwatch}
 LAUNCH=${LAUNCH//__OPINPUT__/$sq_opinput}
 if [ "$KIND" = secondmate ]; then
   sq_home=$(shell_quote "$PROJ_ABS")

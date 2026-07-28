@@ -44,6 +44,7 @@ If `jq` is missing or hook stdin is empty, the guard exits 0 because it cannot s
 - Pi listens for `agent_settled` in `.pi/extensions/fm-primary-turnend-guard.ts`, runs once per logical agent run, and calls `pi.sendUserMessage(..., { deliverAs: "followUp" })` once when the guard returns 2.
 - Grok registers a `Stop` hook in `.grok/hooks/fm-primary-turnend-guard.json` and uses `bin/fm-turnend-guard-grok.sh` to resume the reported session once when the shared guard returns 2.
   The adapter intentionally omits `--permission-mode`, so a passive hook cannot grant stronger permissions than the resumed session default.
+- omp's own `.omp/extensions/fm-primary-omp-watch.ts` extension implements this independently rather than sharing Pi's mechanism: it listens for `agent_settled` and `agent_end`, checks `state/.wake-queue` and its own arm-child liveness directly, and re-arms or injects a wake reminder without calling the shared `bin/fm-turnend-guard.sh` predicate the other harnesses above use.
 
 Claude and Codex can block a Stop directly with exit status 2 and stderr.
 Both payloads carry `stop_hook_active`.
