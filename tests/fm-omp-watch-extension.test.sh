@@ -267,6 +267,7 @@ for (let i = 0; i < 100; i += 1) {
 if (secondPid > 0) {
   try { process.kill(secondPid, "SIGKILL"); } catch {}
 }
+EOF
 )
   status=$?
   expect_code 0 "$status" "omp liveness probe must reject a dead child"
@@ -401,6 +402,132 @@ EOF
   pass "omp legitimate live-child no-op returns unchanged"
 }
 
+# --- Test 7: replacement session in the same process re-arms on its own ---
+#
+# omp fires session_shutdown for ordinary same-process session replacement
+# (/new, /resume, /fork, reload), not only for terminal quit. The extension must
+# bind arm state per session activation so the replacement arms itself, must not
+# re-arm while the retired activation is the current one, and must arm on load
+# when it already owns the watcher lock.
+test_omp_replacement_session_rearms() {
+  local repo home plugin log stop out status
+  repo="$TMP_ROOT/omp-replacement-root"
+  home="$TMP_ROOT/omp-replacement-home"
+  log="$TMP_ROOT/omp-replacement.log"
+  stop="$TMP_ROOT/omp-replacement.stop"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_omp_watch_extension_fixture "$repo"
+  plugin="$repo/.omp/extensions/fm-primary-omp-watch.ts"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+printf 'arm\n' >> "${FM_ARM_LOG:?}"
+trap 'exit 0' TERM INT
+while [ ! -e "$FM_STOP_FILE" ]; do sleep 0.02; done
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$log" FM_STOP_FILE="$stop" FM_WATCH_REARM_RETRY_LIMIT=1 node --input-type=module 2>&1 <<'EOF'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+let tool = null;
+let wakes = 0;
+const handlers = new Map();
+const pi = {
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
+  registerCommand() {},
+  registerTool(candidate) {
+    if (candidate.name === "fm_watch_arm_omp") tool = candidate;
+  },
+  sendUserMessage: async () => {
+    wakes += 1;
+  },
+};
+
+const armCount = () => {
+  if (!existsSync(process.env.FM_ARM_LOG)) return 0;
+  const body = readFileSync(process.env.FM_ARM_LOG, "utf8").trim();
+  return body ? body.split("\n").length : 0;
+};
+const waitForArms = async (want) => {
+  for (let i = 0; i < 300 && armCount() < want; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  return armCount();
+};
+
+// Own the watcher lock: lockOwnership() treats the recorded pid as owned when it
+// is this process's parent, which is the bash test process that spawned node.
+mkdirSync(`${process.env.FM_HOME}/state/.watch.lock`, { recursive: true });
+writeFileSync(
+  `${process.env.FM_HOME}/state/.watch.lock/pid-identity`,
+  `${process.ppid}:omp-replacement-test\n`,
+);
+
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+
+// 1. Auto-arm on load, because this session already owns the lock.
+if ((await waitForArms(1)) !== 1) {
+  throw new Error(`extension did not auto-arm on load: ${armCount()} arm children`);
+}
+
+const sessionStart = handlers.get("session_start");
+const sessionShutdown = handlers.get("session_shutdown");
+if (!sessionStart) throw new Error("no session_start handler registered");
+if (!sessionShutdown) throw new Error("no session_shutdown handler registered");
+
+// 2. session_start with a live arm child must not spawn a second one.
+await sessionStart();
+await new Promise((resolve) => setTimeout(resolve, 100));
+if (armCount() !== 1) {
+  throw new Error(`session_start spawned a redundant arm child: ${armCount()} arm children`);
+}
+
+// 3. Retire the activation. Until a replacement session starts, nothing may
+//    re-arm — this is the terminal-quit case, and the manual tool is refused too.
+await sessionShutdown();
+await new Promise((resolve) => setTimeout(resolve, 200));
+if (armCount() !== 1) {
+  throw new Error(`arm re-spawned after session_shutdown: ${armCount()} arm children`);
+}
+const whileStopped = await tool.execute({}, undefined, undefined, {});
+if (!whileStopped.content[0]?.text.includes("not armed")) {
+  throw new Error(`retired activation still armed on request: ${whileStopped.content[0]?.text}`);
+}
+if (armCount() !== 1) {
+  throw new Error(`refused arm request still spawned a child: ${armCount()} arm children`);
+}
+// The retired activation's arm child closed when it was retired. That late
+// callback belongs to a session that is gone, so it must deliver no wake.
+if (wakes !== 0) {
+  throw new Error(`retired activation delivered ${wakes} wake(s) after session_shutdown`);
+}
+
+// 4. A replacement session in the same process must re-arm with no tool call.
+await sessionStart();
+if ((await waitForArms(2)) !== 2) {
+  throw new Error(`replacement session did not re-arm: ${armCount()} arm children`);
+}
+
+// 5. The replacement owns that child, so a manual call is a no-op again.
+const afterReplacement = await tool.execute({}, undefined, undefined, {});
+if (!afterReplacement.content[0]?.text.includes("already owns an arm child")) {
+  throw new Error(`replacement session lost ownership of its arm child: ${afterReplacement.content[0]?.text}`);
+}
+
+// Clean up — write stop file so the arm child exits cleanly.
+writeFileSync(process.env.FM_STOP_FILE, "stop\n");
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "omp replacement session must re-arm without a manual tool call"
+  [ -z "$out" ] || fail "omp replacement-session test printed output: $out"
+  pass "omp replacement session re-arms itself and a retired activation stays refused"
+}
+
 # --- Run them ---
 test_omp_close_clears_child
 test_omp_error_clears_child
@@ -408,6 +535,7 @@ test_omp_retry_exhaustion_clears_child
 test_omp_liveness_probe_rejects_dead_child
 test_omp_session_restart_resets_state
 test_omp_live_child_noop_works
+test_omp_replacement_session_rearms
 
 echo ""
 echo "--- Results ---"
