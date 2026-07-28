@@ -21,6 +21,15 @@ type CloseClassification = {
   message: string;
 };
 
+type SessionGeneration = {
+  stopping: boolean;
+  child: ChildProcess | null;
+  retryTimer: NodeJS.Timeout | null;
+  retryFailures: number;
+  restoring: boolean;
+  seq: number;
+};
+
 const extensionFile = fileURLToPath(import.meta.url);
 const extensionDir = dirname(extensionFile);
 const root = resolve(extensionDir, "../..");
@@ -37,14 +46,41 @@ const armReadyTimeoutMs = positiveInteger("FM_PI_ARM_READY_TIMEOUT_MS", 12000);
 const armRetireTimeoutMs = positiveInteger("FM_WATCH_ARM_RETIRE_TIMEOUT_MS", 1000);
 const repairOnlyHint = "call fm_watch_arm_omp again only after a later notification says the cycle is missing, failed, or unhealthy";
 
-let child: ChildProcess | null = null;
-let retryTimer: ReturnType<typeof setTimeout> | null = null;
-let retryFailures = 0;
-let stopping = false;
-let seq = 0;
-let restoring = false;
+// Session-generation ownership. omp fires session_shutdown for ordinary
+// same-process session replacement (/new, /resume, /fork, reload) as well as for
+// terminal quit, so process-wide arm state stays latched off after an ordinary
+// replacement and the session can never re-arm on its own. One generation is
+// bound per session activation instead: only the active, non-stopping generation
+// may start, retry, or clear an arm child, so in-flight work owned by a retired
+// session becomes a no-op. A replacement session_start activates a fresh live
+// generation, while terminal quit leaves the final generation stopped and every
+// late callback refused.
+let activeGeneration: SessionGeneration | null = null;
 const armReadiness = new WeakMap<ChildProcess, Promise<boolean>>();
 const armClose = new WeakMap<ChildProcess, Promise<void>>();
+
+function createGeneration(): SessionGeneration {
+  return {
+    stopping: false,
+    child: null,
+    retryTimer: null,
+    retryFailures: 0,
+    restoring: false,
+    seq: 0,
+  };
+}
+
+function generationIsLive(generation: SessionGeneration): boolean {
+  return activeGeneration === generation && !generation.stopping;
+}
+
+function stopGeneration(generation: SessionGeneration): void {
+  generation.stopping = true;
+  clearTimeout(generation.retryTimer ?? undefined);
+  generation.retryTimer = null;
+  if (generation.child) generation.child.kill("SIGTERM");
+  generation.child = null;
+}
 
 function positiveInteger(name: string, fallback: number): number {
   const value = Number(process.env[name]);
@@ -125,14 +161,19 @@ function ensureLine(content: string): string {
   return content.endsWith("\n") ? content : content + "\n";
 }
 
-function startArm(predecessorPid?: string): { child: ChildProcess; readiness: Promise<boolean>; close: Promise<void> } {
-  seq += 1;
+function startArm(
+  owner: SessionGeneration,
+  predecessorPid?: string,
+): { child: ChildProcess; readiness: Promise<boolean>; close: Promise<void> } | null {
+  if (!generationIsLive(owner)) return null;
+  owner.seq += 1;
   const args = predecessorPid ? ["--restart"] : [];
   const armChild = spawn(armScript, args, {
     cwd: fmRoot,
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, FM_HOME: fmHome, FM_ROOT_OVERRIDE: fmRoot },
   });
+  owner.child = armChild;
 
   let stdout = "";
   let stderr = "";
@@ -141,7 +182,7 @@ function startArm(predecessorPid?: string): { child: ChildProcess; readiness: Pr
   armChild.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); });
 
   const releaseChild = (): void => {
-    if (child === armChild) child = null;
+    if (owner.child === armChild) owner.child = null;
   };
 
   const readiness = new Promise<boolean>((resolveReady) => {
@@ -163,11 +204,11 @@ function startArm(predecessorPid?: string): { child: ChildProcess; readiness: Pr
       if (settled) return;
       settled = true;
       const result = classifyClose(stdout, stderr, closeCode, closeSignal);
-      if (child === armChild && !stopping) {
+      if (owner.child === armChild && generationIsLive(owner)) {
         if (result.kind === "actionable") {
           void sendWake(result.message);
         } else {
-          void scheduleRetry(result.message, armChild.pid ? String(armChild.pid) : undefined);
+          void scheduleRetry(owner, result.message, armChild.pid ? String(armChild.pid) : undefined);
         }
       }
       releaseChild();
@@ -179,8 +220,9 @@ function startArm(predecessorPid?: string): { child: ChildProcess; readiness: Pr
     if (settled) return;
     settled = true;
     releaseChild();
-    if (stopping) return;
+    if (!generationIsLive(owner)) return;
     void scheduleRetry(
+      owner,
       `watcher: FAILED - omp extension arm child failed: ${err.message}`,
       armChild.pid ? String(armChild.pid) : undefined,
     );
@@ -243,36 +285,48 @@ async function retireArm(armChild: ChildProcess | null): Promise<boolean> {
   });
 }
 
-async function restoreAfterActionableClose(predecessorArmPid: string): Promise<string> {
+async function restoreAfterActionableClose(
+  owner: SessionGeneration,
+  predecessorArmPid: string,
+): Promise<string> {
   let failure = "";
-  for (let attempt = 0; attempt <= retryLimit; attempt += 1) {
-    if (stopping) return "";
-    const replacement = startArm(predecessorArmPid);
-    const successorChild = replacement.child;
-    child = successorChild;
-    const ready = await waitForReadiness(successorChild);
-    if (ready && child === successorChild) return "";
-    failure = `successor arm attempt ${attempt + 1}/${retryLimit + 1}: not ready within ${armReadyTimeoutMs}ms`;
-    if (attempt < retryLimit) await waitForRetry(attempt + 1);
+  owner.restoring = true;
+  try {
+    for (let attempt = 0; attempt <= retryLimit; attempt += 1) {
+      if (!generationIsLive(owner)) return "";
+      const replacement = startArm(owner, predecessorArmPid);
+      if (!replacement) return "";
+      const successorChild = replacement.child;
+      const ready = await waitForReadiness(successorChild);
+      if (ready && owner.child === successorChild) return "";
+      failure = `successor arm attempt ${attempt + 1}/${retryLimit + 1}: not ready within ${armReadyTimeoutMs}ms`;
+      if (attempt < retryLimit) await waitForRetry(attempt + 1);
+    }
+    return failure;
+  } finally {
+    owner.restoring = false;
   }
-  return failure;
 }
 
-async function scheduleRetry(message: string, predecessorArmPid?: string): Promise<void> {
-  if (stopping) return;
-  retryFailures += 1;
-  if (retryFailures > retryLimit) {
-    child = null;
-    surfaceFailure(`watcher arm retry exhausted after ${retryFailures} failures: ${message}`);
+async function scheduleRetry(
+  owner: SessionGeneration,
+  message: string,
+  predecessorArmPid?: string,
+): Promise<void> {
+  if (!generationIsLive(owner)) return;
+  owner.retryFailures += 1;
+  if (owner.retryFailures > retryLimit) {
+    owner.child = null;
+    surfaceFailure(`watcher arm retry exhausted after ${owner.retryFailures} failures: ${message}`);
     return;
   }
-  await waitForRetry(retryFailures);
-  if (stopping) return;
-  const replacement = startArm(predecessorArmPid);
-  child = replacement.child;
+  await waitForRetry(owner.retryFailures);
+  if (!generationIsLive(owner)) return;
+  const replacement = startArm(owner, predecessorArmPid);
+  if (!replacement) return;
   const ready = await waitForReadiness(replacement.child);
-  if (!ready && child === replacement.child) {
-    await scheduleRetry(`retry ${retryFailures}: arm not ready`, predecessorArmPid);
+  if (!ready && owner.child === replacement.child) {
+    await scheduleRetry(owner, `retry ${owner.retryFailures}: arm not ready`, predecessorArmPid);
   }
 }
 
@@ -283,28 +337,40 @@ let pi: ExtensionAPI;
 export default function (api: ExtensionAPI) {
   pi = api;
 
-  function stopArm(): void {
-    stopping = true;
-    if (retryTimer) clearTimeout(retryTimer);
-    retryTimer = null;
-    if (child) child.kill("SIGTERM");
-    child = null;
+  // This factory bind is the first session activation.
+  let generation = createGeneration();
+  activeGeneration = generation;
+
+  // Automatic arming. The extension owns continuity, so it arms itself whenever
+  // this session already holds the watcher lock and has neither a live arm child
+  // nor a scheduled retry; the tool is only a repair path.
+  function armIfOwned(): void {
+    if (!generationIsLive(generation)) return;
+    if (generation.child || generation.retryTimer) return;
+    if (lockOwnership() !== "owned") return;
+    startArm(generation);
   }
 
   const cleanupOnProcessExit = () => {
-    stopArm();
+    stopGeneration(generation);
   };
   process.once("exit", cleanupOnProcessExit);
 
   api.on("session_shutdown", () => {
-    stopArm();
+    stopGeneration(generation);
   });
 
   api.on("session_start", () => {
+    // A replacement session in the same process reaches a stopped generation.
+    // Give it a fresh live one so monitoring re-arms with no manual tool call,
+    // while a terminal quit leaves its final generation stopped forever.
+    if (generation.stopping) generation = createGeneration();
+    activeGeneration = generation;
     markLoaded();
-    if (child && (!child.pid || !pidAlive(String(child.pid)))) {
-      child = null;
+    if (generation.child && (!generation.child.pid || !pidAlive(String(generation.child.pid)))) {
+      generation.child = null;
     }
+    armIfOwned();
   });
 
   // Register the fm_watch_arm_omp tool — the model calls this to arm supervision.
@@ -319,28 +385,32 @@ export default function (api: ExtensionAPI) {
     execute() {
       markLoaded();
 
+      if (!generationIsLive(generation)) {
+        return {
+          content: [{ type: "text" as const, text: "watcher: not armed - this omp session is shutting down; a replacement session arms itself without a manual call" }],
+          details: { ok: false, message: "shutting down" },
+        };
+      }
 
-      if (child && !stopping) {
-        if (!child.killed && child.pid && pidAlive(String(child.pid))) {
+      if (generation.child) {
+        if (!generation.child.killed && generation.child.pid && pidAlive(String(generation.child.pid))) {
           return {
             content: [{ type: "text" as const, text: `watcher: unchanged - omp extension already owns an arm child; no manual re-arm needed; ${repairOnlyHint}` }],
             details: { ok: true, message: "already armed" },
           };
         }
-        child = null;
+        generation.child = null;
       }
 
-      if (retryTimer) {
+      if (generation.retryTimer) {
         return {
           content: [{ type: "text" as const, text: `watcher: unchanged - omp extension already owns a scheduled continuity retry; no manual re-arm needed; ${repairOnlyHint}` }],
           details: { ok: true, message: "retry scheduled" },
         };
       }
 
-      stopping = false;
-      retryFailures = 0;
-      const result = startArm();
-      child = result.child;
+      generation.retryFailures = 0;
+      startArm(generation);
 
       return {
         content: [{ type: "text" as const, text: "watcher: started - omp extension arm child spawned; watcher cycle is live" }],
@@ -348,4 +418,7 @@ export default function (api: ExtensionAPI) {
       };
     },
   });
+
+  markLoaded();
+  armIfOwned();
 }
