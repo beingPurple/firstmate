@@ -57,6 +57,10 @@ test_tracked_omp_extension_present_and_self_hashing() {
   assert_not_contains "$text" "registerCommand" "tracked extension registers a slash command omp's API surface here does not expose"
   assert_contains "$text" 'pi.on?.("agent_settled"' "tracked extension does not listen for agent_settled"
   assert_contains "$text" 'pi.on?.("agent_end"' "tracked extension does not also listen for agent_end"
+  assert_contains "$text" "type SessionGeneration" "tracked extension lacks an explicit session-generation owner"
+  assert_contains "$text" "function activateGeneration" "tracked extension does not activate a live generation for replacement sessions"
+  assert_contains "$text" "function generationIsLive" "tracked extension does not gate arm mutations on the live generation"
+  assert_contains "$text" "watcher: not armed - omp session is shutting down" "tracked extension missing the terminal shutdown refusal"
   pass "omp primary watcher extension is tracked at its auto-discovered path, self-hashing, and omp-native"
 }
 
@@ -358,8 +362,190 @@ EOF
   pass "omp extension injects no false wakes and collapses overlapping turn-end calls into one"
 }
 
+test_omp_session_transition_generation_owner() {
+  local repo home plugin child_pid_file arm_log out status
+  repo="$TMP_ROOT/omp-session-transition-root"
+  home="$TMP_ROOT/omp-session-transition-home"
+  child_pid_file="$TMP_ROOT/omp-session-transition-child.pid"
+  arm_log="$TMP_ROOT/omp-session-transition-arm.log"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_omp_watch_extension_fixture "$repo"
+  plugin="$repo/.omp/extensions/fm-primary-omp-watch.ts"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'watcher: started pid=%s\n' "$$"
+printf '%s\n' "$$" > "${FM_CHILD_PID_FILE:?}"
+printf 'arm pid=%s\n' "$$" >> "${FM_ARM_LOG:?}"
+trap 'exit 0' TERM INT
+while :; do sleep 0.2; done
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_CHILD_PID_FILE="$child_pid_file" FM_ARM_LOG="$arm_log" FM_WATCH_REARM_RETRY_BASE_MS=5 FM_WATCH_REARM_RETRY_MAX_MS=10 FM_WATCH_REARM_RETRY_LIMIT=2 node --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+const shuttingDown = "watcher: not armed - omp session is shutting down";
+
+function makeOmp() {
+  const handlers = new Map();
+  let tool = null;
+  const pi = {
+    on(event, handler) {
+      handlers.set(event, handler);
+    },
+    tool(candidate) {
+      if (candidate.name === "fm_watch_arm_omp") tool = candidate;
+    },
+    sendUserMessage: async () => {},
+  };
+  return { pi, handlers, getTool: () => tool };
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(Number(pid), 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function waitFor(pred, label, attempts = 250) {
+  for (let i = 0; i < attempts; i += 1) {
+    if (pred()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`timeout waiting for ${label}`);
+}
+
+function recordedChild() {
+  if (!existsSync(process.env.FM_CHILD_PID_FILE)) return "";
+  return readFileSync(process.env.FM_CHILD_PID_FILE, "utf8").trim();
+}
+
+function liveArmPids() {
+  if (!existsSync(process.env.FM_ARM_LOG)) return [];
+  return readFileSync(process.env.FM_ARM_LOG, "utf8")
+    .trim()
+    .split(/\n/)
+    .filter(Boolean)
+    .map((line) => {
+      const match = /pid=(\d+)/.exec(line);
+      return match ? match[1] : "";
+    })
+    .filter(Boolean)
+    .filter(pidAlive);
+}
+
+// Own the session lock so every activation's arm precondition holds.
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+
+// First session: the factory bind is an activation, so it auto-arms.
+const startup = makeOmp();
+mod.default(startup.pi);
+await waitFor(() => recordedChild() !== "", "startup child");
+const startupChild = recordedChild();
+if (!pidAlive(startupChild)) throw new Error("startup child was not alive");
+const staleTool = startup.getTool();
+if (!staleTool) throw new Error("omp watch tool was not registered");
+
+// Ordinary same-process replacement (/new, /resume, /fork, reload) arrives as
+// session_shutdown followed by session_start. The retired generation must stay
+// refused while the replacement arms again without restarting omp.
+await startup.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "new" }, {});
+await waitFor(() => !pidAlive(startupChild), "startup child exit");
+const retired = await staleTool.execute();
+if (retired.details?.ok !== false || retired.details.message !== shuttingDown) {
+  throw new Error(`retired generation must refuse: ${JSON.stringify(retired.details)}`);
+}
+
+// Replacement session bound as a fresh extension instance.
+const replacement = makeOmp();
+mod.default(replacement.pi);
+await replacement.handlers.get("session_start")?.({ type: "session_start", reason: "new" }, {});
+const replacementArm = await replacement.getTool().execute();
+if (!replacementArm.details?.ok) {
+  throw new Error(`replacement arm failed: ${JSON.stringify(replacementArm.details)}`);
+}
+if (String(replacementArm.details.message).includes("shutting down")) {
+  throw new Error("replacement session still refused with the shutting-down latch");
+}
+await waitFor(() => {
+  const child = recordedChild();
+  return child && child !== startupChild && pidAlive(child);
+}, "replacement child");
+const activeChild = recordedChild();
+if (liveArmPids().length !== 1) {
+  throw new Error(`replacement expected exactly one live arm child, got ${liveArmPids().join(",") || "(none)"}`);
+}
+
+// A stale prior-generation callback must not stop, rearm, or clear the active
+// generation's arm child.
+const stale = await staleTool.execute();
+if (stale.details?.ok !== false || stale.details.message !== shuttingDown) {
+  throw new Error(`stale prior generation did not refuse: ${JSON.stringify(stale.details)}`);
+}
+if (!pidAlive(activeChild)) throw new Error("active generation child died after a stale callback");
+if (pidAlive(startupChild)) throw new Error("startup generation child was resurrected");
+if (liveArmPids().length !== 1 || liveArmPids()[0] !== activeChild) {
+  throw new Error(`stale callback mutated the live arm set: ${liveArmPids().join(",")}`);
+}
+await startup.handlers.get("agent_settled")?.();
+if (recordedChild() !== activeChild || !pidAlive(activeChild)) {
+  throw new Error("stale agent boundary replaced the active generation's arm child");
+}
+if (liveArmPids().length !== 1 || liveArmPids()[0] !== activeChild) {
+  throw new Error(`stale agent boundary mutated the live arm set: ${liveArmPids().join(",")}`);
+}
+const redundant = await replacement.getTool().execute();
+if (!redundant.details?.ok || !String(redundant.details.message).includes("unchanged")) {
+  throw new Error(`active generation lost single-flight ownership: ${JSON.stringify(redundant.details)}`);
+}
+
+// Same bound instance: ordinary shutdown then session_start with no fresh
+// factory bind must also activate a live generation and arm again, and
+// session_start alone must be enough - no explicit tool call.
+await replacement.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "resume" }, {});
+await waitFor(() => !pidAlive(activeChild), "same-instance previous child exit");
+await replacement.handlers.get("session_start")?.({ type: "session_start", reason: "resume" }, {});
+await waitFor(() => {
+  const child = recordedChild();
+  return child && child !== activeChild && pidAlive(child);
+}, "same-instance replacement child armed by session_start alone");
+if (liveArmPids().length !== 1) {
+  throw new Error(`same-instance expected one live arm child, got ${liveArmPids().join(",")}`);
+}
+// A first-cycle call into the already-armed replacement is an ownership no-op.
+const sameInstanceArm = await replacement.getTool().execute();
+if (!sameInstanceArm.details?.ok || !String(sameInstanceArm.details.message).includes("unchanged")) {
+  throw new Error(`same-instance replacement arm failed: ${JSON.stringify(sameInstanceArm.details)}`);
+}
+
+// Real terminal quit leaves the final generation stopped, so late rearming
+// stays refused and no arm child survives.
+const finalChild = recordedChild();
+await replacement.handlers.get("session_shutdown")?.({ type: "session_shutdown", reason: "quit" }, {});
+await waitFor(() => !pidAlive(finalChild), "terminal shutdown child exit");
+const afterQuit = await replacement.getTool().execute();
+if (afterQuit.details?.ok !== false || afterQuit.details.message !== shuttingDown) {
+  throw new Error(`terminal quit must keep the shutting-down refusal: ${JSON.stringify(afterQuit.details)}`);
+}
+await replacement.handlers.get("agent_settled")?.();
+if (liveArmPids().length !== 0) {
+  throw new Error(`terminal quit left live arm children: ${liveArmPids().join(",")}`);
+}
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "omp session transitions must rearm through an explicit generation owner"
+  [ -z "$out" ] || fail "omp session-transition generation owner test printed output: $out"
+  pass "omp session transitions arm a fresh generation after ordinary shutdown while stale callbacks and terminal quit stay refused"
+}
+
 test_tracked_omp_extension_present_and_self_hashing
 test_omp_auto_arm_on_startup
 test_omp_wake_detection_at_turn_end
 test_omp_survives_reload_via_retry_backoff
 test_omp_no_false_wakes_and_double_injection_guard
+test_omp_session_transition_generation_owner

@@ -5,6 +5,16 @@
 // omp does not have a Stop hook equivalent, so this extension replaces both
 // fm-primary-pi-watch.ts (watcher lifecycle) and fm-primary-turnend-guard.ts
 // (wake injection at agent boundaries) in a single file.
+//
+// Session-generation ownership (stated once here):
+// omp emits session_shutdown for ordinary same-process replacements (/new,
+// /resume, /fork, reload) as well as terminal quit. This extension binds one
+// generation per session activation. Only the active live generation may start,
+// stop, rearm, or clear the arm child. Replacement session_start (or a fresh
+// factory bind) activates a new live generation so monitoring can arm again
+// without restarting omp. Terminal quit leaves the final generation stopped so
+// late callbacks cannot rearm. Stale callbacks from a prior generation are
+// no-ops against the active replacement.
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -24,6 +34,16 @@ type LockOwnership = "owned" | "missing" | "other";
 type CloseClassification = {
   kind: "actionable" | "failure";
   message: string;
+};
+
+type SessionGeneration = {
+  id: number;
+  stopping: boolean;
+  child: ChildProcess | null;
+  retryTimer: NodeJS.Timeout | null;
+  retryFailures: number;
+  restoring: boolean;
+  seq: number;
 };
 
 // ── path and env resolution ──────────────────────────────────────────────────
@@ -57,16 +77,50 @@ const armRetireTimeoutMs = positiveInteger("FM_WATCH_ARM_RETIRE_TIMEOUT_MS", 100
 
 // ── mutable state ────────────────────────────────────────────────────────────
 
-let child: ChildProcess | null = null;
-let retryTimer: NodeJS.Timeout | null = null;
-let retryFailures = 0;
-let stopping = false;
-let seq = 0;
-let restoring = false;
+const shuttingDownMessage = "watcher: not armed - omp session is shutting down";
+
+// Per-session-activation arm state. See the session-generation ownership note at
+// the top of this file: every arm, retry, and restore callback carries the
+// generation that created it, so a callback from a retired generation cannot
+// touch the active replacement's arm child.
+let nextGenerationId = 0;
+let activeGeneration: SessionGeneration | null = null;
+// Turn-boundary reentrancy guards. These deliberately stay process-scoped rather
+// than per-generation: both are reset at the start of every agent-boundary
+// check, so a value left behind by a retired generation self-corrects on the
+// next boundary instead of leaking arm authority across generations.
 let wakeFollowupActive = false;
 let agentSettledCheckInFlight = false;
 const armReadiness = new WeakMap<ChildProcess, Promise<boolean>>();
 const armClose = new WeakMap<ChildProcess, Promise<void>>();
+
+function createGeneration(): SessionGeneration {
+  return {
+    id: ++nextGenerationId,
+    stopping: false,
+    child: null,
+    retryTimer: null,
+    retryFailures: 0,
+    restoring: false,
+    seq: 0,
+  };
+}
+
+function activateGeneration(generation: SessionGeneration): void {
+  activeGeneration = generation;
+}
+
+function generationIsLive(generation: SessionGeneration): boolean {
+  return activeGeneration === generation && !generation.stopping;
+}
+
+function stopGeneration(generation: SessionGeneration): void {
+  generation.stopping = true;
+  clearTimeout(generation.retryTimer ?? undefined);
+  generation.retryTimer = null;
+  if (generation.child) generation.child.kill("SIGTERM");
+  generation.child = null;
+}
 
 // ── lock ownership (same logic as Pi extensions) ─────────────────────────────
 
@@ -126,7 +180,12 @@ function encodeOperationalInput(kind: string, content: string): string {
 
 // ── wake delivery ────────────────────────────────────────────────────────────
 
-async function sendWake(pi: ExtensionAPI, message: string): Promise<void> {
+async function sendWake(
+  pi: ExtensionAPI,
+  owner: SessionGeneration,
+  message: string,
+): Promise<void> {
+  if (!generationIsLive(owner)) return;
   const content = encodeOperationalInput(
     "watcher",
     `FIRSTMATE WATCHER WAKE: ${message}\n\nRun bin/fm-wake-drain.sh first and handle the queued wake. Watcher continuity is extension-owned.`,
@@ -144,17 +203,19 @@ function hasQueuedWakes(): boolean {
     return false;
   }
 }
-async function checkWakeQueue(pi: ExtensionAPI): Promise<void> {
+async function checkWakeQueue(pi: ExtensionAPI, owner: SessionGeneration): Promise<void> {
   if (wakeFollowupActive) return;
+  if (!generationIsLive(owner)) return;
 
   // Watcher child close handler delivers actionable wakes. This guard is a
   // safety net: if the watcher died without delivering (or before the close
   // handler could send the wake), check the queue and inject a reminder.
-  if (!child && hasQueuedWakes()) {
+  if (!owner.child && hasQueuedWakes()) {
     wakeFollowupActive = true;
     try {
       await sendWake(
         pi,
+        owner,
         "watcher: the omp extension detected queued wakes but no live watcher child; re-arm and drain.",
       );
     } catch {
@@ -166,8 +227,8 @@ async function checkWakeQueue(pi: ExtensionAPI): Promise<void> {
   // If the watcher child died without queuing anything (failure case) and
   // no retry is scheduled, attempt to re-arm at this agent boundary.
   // This is the omp equivalent of the Pi turn-end guard's re-arm nudge.
-  if (!child && !retryTimer && lockOwnership() === "owned") {
-    startArm(pi);
+  if (!owner.child && !owner.retryTimer && lockOwnership() === "owned") {
+    startArm(pi, owner);
   }
 }
 
@@ -224,30 +285,38 @@ function retryDelay(attempt: number): number {
   return Math.min(retryMaxMs, retryBaseMs * 2 ** Math.max(0, attempt - 1));
 }
 
-function scheduleRetry(pi: ExtensionAPI, message: string, predecessorArmPid: string): void {
-  if (stopping || child || retryTimer) return;
+function scheduleRetry(
+  pi: ExtensionAPI,
+  owner: SessionGeneration,
+  message: string,
+  predecessorArmPid: string,
+): void {
+  if (!generationIsLive(owner) || owner.child || owner.retryTimer) return;
   const ownership = lockOwnership();
   if (ownership !== "owned") {
     void sendWake(
       pi,
+      owner,
       `watcher: FAILED - omp extension cannot restore continuity because this session no longer owns the lock\n${message}`,
     ).catch(() => {});
     return;
   }
-  retryFailures += 1;
-  if (retryFailures > retryLimit) {
+  owner.retryFailures += 1;
+  if (owner.retryFailures > retryLimit) {
     void sendWake(
       pi,
+      owner,
       `watcher: FAILED - omp extension could not restore watcher continuity after ${retryLimit} retries\n${message}`,
     ).catch(() => {});
     return;
   }
   const timer = setTimeout(() => {
-    if (retryTimer === timer) retryTimer = null;
-    startArm(pi, predecessorArmPid);
-  }, retryDelay(retryFailures));
+    if (owner.retryTimer === timer) owner.retryTimer = null;
+    if (!generationIsLive(owner)) return;
+    startArm(pi, owner, predecessorArmPid);
+  }, retryDelay(owner.retryFailures));
   timer.unref();
-  retryTimer = timer;
+  owner.retryTimer = timer;
 }
 
 // ── arm lifecycle ────────────────────────────────────────────────────────────
@@ -282,13 +351,14 @@ async function retireArm(armChild: ChildProcess | null): Promise<boolean> {
 
 async function restoreAfterActionableClose(
   pi: ExtensionAPI,
+  owner: SessionGeneration,
   predecessorArmPid: string,
 ): Promise<string> {
   let failure = "";
   for (let attempt = 0; attempt <= retryLimit; attempt += 1) {
-    if (stopping) return "";
-    const replacement = startArm(pi, predecessorArmPid);
-    const successorChild = child;
+    if (!generationIsLive(owner)) return "";
+    const replacement = startArm(pi, owner, predecessorArmPid);
+    const successorChild = owner.child;
     if (replacement.ok && successorChild && (await waitForReadiness(successorChild)))
       return "";
     if (replacement.ok) {
@@ -313,9 +383,12 @@ async function restoreAfterActionableClose(
   return `${failure}\nwatcher: FAILED - omp extension could not restore watcher continuity after ${retryLimit} retries`;
 }
 
-function startArm(pi: ExtensionAPI, predecessorArmPid = ""): ArmResult {
-  if (stopping)
-    return { ok: false, message: "watcher: not armed - omp session is shutting down" };
+function startArm(
+  pi: ExtensionAPI,
+  owner: SessionGeneration,
+  predecessorArmPid = "",
+): ArmResult {
+  if (!generationIsLive(owner)) return { ok: false, message: shuttingDownMessage };
   const ownership = lockOwnership();
   if (ownership === "other")
     return {
@@ -331,21 +404,21 @@ function startArm(pi: ExtensionAPI, predecessorArmPid = ""): ArmResult {
     };
   }
   markLoaded();
-  if (child) {
+  if (owner.child) {
     return {
       ok: true,
       message:
         "watcher: unchanged - omp extension already owns an arm child; re-arm is automatic",
     };
   }
-  if (retryTimer) {
+  if (owner.retryTimer) {
     return {
       ok: true,
       message:
         "watcher: unchanged - omp extension already owns a scheduled continuity retry; re-arm is automatic",
     };
   }
-  const id = ++seq;
+  const id = ++owner.seq;
   const env = {
     ...process.env,
     FM_HOME: fmHome,
@@ -366,7 +439,7 @@ function startArm(pi: ExtensionAPI, predecessorArmPid = ""): ArmResult {
       stdio: ["ignore", "pipe", "pipe"],
     },
   );
-  child = armChild;
+  owner.child = armChild;
   let stdout = "";
   let stderr = "";
   let settled = false;
@@ -392,7 +465,7 @@ function startArm(pi: ExtensionAPI, predecessorArmPid = ""): ArmResult {
     }
   };
   const releaseChild = (): void => {
-    if (child === armChild) child = null;
+    if (owner.child === armChild) owner.child = null;
   };
   armChild.stdout.on("data", (chunk: Buffer) => {
     stdout += chunk.toString();
@@ -408,27 +481,27 @@ function startArm(pi: ExtensionAPI, predecessorArmPid = ""): ArmResult {
     resolveClosed();
     settleReadiness(false);
     releaseChild();
-    if (stopping) return;
+    if (!generationIsLive(owner)) return;
     const classification = classifyClose(stdout, stderr, code, signal);
     const predecessor = String(armChild.pid ?? "");
     if (classification.kind === "actionable") {
-      retryFailures = 0;
-      restoring = true;
+      owner.retryFailures = 0;
+      owner.restoring = true;
       // Prevent agent_settled from double-injecting while we restore.
       wakeFollowupActive = true;
       void (async () => {
-        const failure = await restoreAfterActionableClose(pi, predecessor);
-        restoring = false;
-        if (stopping) return;
+        const failure = await restoreAfterActionableClose(pi, owner, predecessor);
+        if (generationIsLive(owner)) owner.restoring = false;
+        if (!generationIsLive(owner)) return;
         const message = failure
           ? `${classification.message}\n\n${failure}`
           : classification.message;
-        await sendWake(pi, message);
+        await sendWake(pi, owner, message);
       })().catch(() => {});
       return;
     }
-    if (restoring) return;
-    scheduleRetry(pi, classification.message, predecessor);
+    if (owner.restoring) return;
+    scheduleRetry(pi, owner, classification.message, predecessor);
   });
   armChild.on("error", (error: Error) => {
     if (settled) return;
@@ -436,10 +509,11 @@ function startArm(pi: ExtensionAPI, predecessorArmPid = ""): ArmResult {
     resolveClosed();
     settleReadiness(false);
     releaseChild();
-    if (stopping) return;
-    if (restoring) return;
+    if (!generationIsLive(owner)) return;
+    if (owner.restoring) return;
     scheduleRetry(
       pi,
+      owner,
       `watcher: FAILED - omp extension arm child ${id} failed: ${error.message}`,
       String(armChild.pid ?? ""),
     );
@@ -450,22 +524,22 @@ function startArm(pi: ExtensionAPI, predecessorArmPid = ""): ArmResult {
   };
 }
 
-function stopArm(): void {
-  stopping = true;
-  clearTimeout(retryTimer);
-  retryTimer = null;
-  if (child) child.kill("SIGTERM");
-  child = null;
-}
-
 // ── extension entry point ────────────────────────────────────────────────────
 
 export default function (pi: ExtensionAPI) {
-  // Session start: arm the watcher if we own the lock.
+  // One generation per session activation; this factory bind is the first one.
+  let generation = createGeneration();
+  activateGeneration(generation);
+
+  // Session start: activate this session's generation and arm if we own the
+  // lock. A replacement session in the same process reaches a stopped
+  // generation, so it gets a fresh live one and can arm again.
   pi.on?.("session_start", () => {
+    if (generation.stopping) generation = createGeneration();
+    activateGeneration(generation);
     markLoaded();
-    if (lockOwnership() === "owned" && !child && !retryTimer) {
-      startArm(pi);
+    if (lockOwnership() === "owned" && !generation.child && !generation.retryTimer) {
+      startArm(pi, generation);
     }
   });
   // Agent settled: check for queued wakes the agent should process.
@@ -479,7 +553,7 @@ export default function (pi: ExtensionAPI) {
       // Reset the follow-up guard at agent boundaries so a new wake can be
       // injected if the queue has accumulated items since the last check.
       wakeFollowupActive = false;
-      await checkWakeQueue(pi);
+      await checkWakeQueue(pi, generation);
     } finally {
       agentSettledCheckInFlight = false;
     }
@@ -490,9 +564,12 @@ export default function (pi: ExtensionAPI) {
   pi.on?.("agent_settled", onAgentSettled);
   pi.on?.("agent_end", onAgentSettled);
 
-  // Session shutdown: clean up the watcher child.
+  // Session shutdown: retire this generation and its watcher child. Ordinary
+  // same-process replacement then arms a fresh generation from session_start,
+  // while a terminal quit leaves this final generation stopped so late
+  // callbacks cannot rearm.
   pi.on?.("session_shutdown", () => {
-    stopArm();
+    stopGeneration(generation);
   });
 
   // Register the fm_watch_arm_omp tool for manual arming.
@@ -510,7 +587,7 @@ export default function (pi: ExtensionAPI) {
       "Call fm_watch_arm_omp only for the first required cycle or after a notification says the cycle is missing, failed, or unhealthy. Do not call it after ordinary work, turn completion, or ordinary signal, stale, check, or heartbeat handling because the omp extension owns re-arming. Never run bin/fm-watch-arm.sh through bash.",
     ],
     execute: async () => {
-      const result = startArm(pi);
+      const result = startArm(pi, generation);
       return {
         content: [{ type: "text", text: result.message }],
         details: result,
@@ -521,8 +598,8 @@ export default function (pi: ExtensionAPI) {
   // Auto-arm on startup if the session is already owned.
   // session_start may have already fired before this extension was loaded
   // (e.g. during omp restart/reload), so also attempt to arm immediately.
-  if (lockOwnership() === "owned" && !child && !retryTimer) {
-    startArm(pi);
+  if (lockOwnership() === "owned" && !generation.child && !generation.retryTimer) {
+    startArm(pi, generation);
   }
 
   markLoaded();
