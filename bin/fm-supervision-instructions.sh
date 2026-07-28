@@ -170,7 +170,7 @@ ordinary_wake_line() {
       printf '%s\n' '- Ordinary wake: take the next foreground bin/fm-watch-checkpoint.sh checkpoint as directed below.'
       ;;
     omp)
-      printf '%s\n' '- Ordinary wake: the omp extension already owns watcher continuity; do not arm another cycle.'
+      printf '%s\n' '- Ordinary wake: the omp extension owns watcher continuity only after this session has armed once; if you have not yet made the one required fm_watch_arm_omp call, make it now, then do not arm another cycle.'
       ;;
     pi)
       printf '%s\n' '- Ordinary wake: the Pi extension already owns watcher continuity; do not arm another cycle.'
