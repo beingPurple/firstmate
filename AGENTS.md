@@ -439,7 +439,8 @@ Update the backlog on every dispatch, completion, and decision for a work item.
 Re-evaluate queued work after every teardown and heartbeat, dispatching items only when dependencies and time gates have cleared.
 
 `bin/fm-linear.sh --help` owns the CLI contract; `docs/configuration.md` owns the backend schema.
-`secondmate-provisioning` and `bin/fm-backlog-handoff.sh` own cross-home handoff safety — not currently supported with the linear backend.
+For the `tasks-axi` backend, `.tasks.toml`, `docs/configuration.md`, and current `tasks-axi --help` own the backlog schema.
+`secondmate-provisioning` and `bin/fm-backlog-handoff.sh` own cross-home handoff safety - not currently supported with the linear backend.
 
 Keep free-form notes free of temporary paths, moving versions, ephemeral identifiers, and copied state that will rot.
 Inspect the current task note before replacing its considered body, and archive the superseded body when recoverability matters rather than appending by default.
