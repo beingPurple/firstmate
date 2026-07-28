@@ -1243,7 +1243,12 @@ run_one_serial() {
   set +e
   # Stream live output while retaining a copy for gate-skip detection.
   # PIPESTATUS[0] is the test script; tee's exit is ignored for aggregate.
-  bash "$script" 2>&1 | tee "$out"
+  # Ambient harness markers are scrubbed so results do not depend on which
+  # harness ran the suite. A test that needs a harness sets its own marker, and
+  # bin/fm-harness.sh checks OMPCODE before CLAUDECODE, so an inherited marker
+  # otherwise preempts every later marker and ancestry branch and produces
+  # failures that exist only when the suite runs from that harness.
+  env -u OMPCODE -u CLAUDECODE -u PI_CODING_AGENT -u GROK_AGENT bash "$script" 2>&1 | tee "$out"
   rc=${PIPESTATUS[0]}
   set -e
   : "${rc:=1}"
@@ -1347,7 +1352,8 @@ else
       export TMPDIR="$work/tmp"
       export TMP="$work/tmp"
       unset FM_HOME FM_STATE_OVERRIDE FM_DATA_OVERRIDE FM_ROOT_OVERRIDE \
-        FM_PROJECTS_OVERRIDE FM_CONFIG_OVERRIDE FM_BACKEND 2>/dev/null || true
+        FM_PROJECTS_OVERRIDE FM_CONFIG_OVERRIDE FM_BACKEND \
+        OMPCODE CLAUDECODE PI_CODING_AGENT GROK_AGENT 2>/dev/null || true
       cd "$ROOT" || exit 1
       begin_ms=$(now_ms)
       bash "$script" >"$work/output" 2>&1
