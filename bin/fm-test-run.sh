@@ -64,6 +64,21 @@
 # under-selecting, and never expands to the complete suite unless --all.
 set -eu
 
+# Collation must not depend on the caller's locale. This script sorts with
+# LC_ALL=C throughout and then compares with comm, but comm honors the ambient
+# locale, so a glibc locale like en_US.UTF-8 rejects correctly-sorted input
+# ("file 2 is not in sorted order") and --check-coverage fails on
+# punctuation-heavy test filenames. C and C.UTF-8 collate by codepoint and
+# agree, which is why CI never caught this.
+#
+# LC_ALL must be unset, not just overridden: it outranks LC_COLLATE, so pinning
+# collation alone is silently defeated by a caller who exports LC_ALL. Clearing
+# it leaves encoding to LANG, so UTF-8 content still compares as intended
+# rather than being forced to C. Both reach every executed script, so no test
+# can pass or fail based on the developer's locale.
+unset LC_ALL
+export LC_COLLATE=C
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT" || exit 1
 
