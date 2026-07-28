@@ -1,2 +1,0 @@
-- alexandria [local-only] - Alexandria wiki that writes itself from chat conversations (added 2026-07-23)
-- firstmate [local-only] - Firstmate fleet management toolkit (added 2026-07-23)
