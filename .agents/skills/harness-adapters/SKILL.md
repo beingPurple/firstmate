@@ -1,6 +1,6 @@
 ---
 name: harness-adapters
-description: Agent-only reference for firstmate harness operations. Use before spawning or recovering a crewmate or secondmate, handling a trust dialog, sending a harness-specific skill invocation, interrupting or exiting an agent, resuming an exited agent, or verifying a new harness adapter. Contains verified facts for claude, codex, opencode, pi, grok, and kimi.
+description: Agent-only reference for firstmate harness operations. Use before spawning or recovering a crewmate or secondmate, handling a trust dialog, sending a harness-specific skill invocation, interrupting or exiting an agent, resuming an exited agent, or verifying a new harness adapter. Contains verified facts for claude, codex, opencode, pi, grok, kimi, and omp.
 user-invocable: false
 metadata:
   internal: true
@@ -123,6 +123,7 @@ The supported launch-profile flags below are verified locally; each row records 
 | pi | `--model <model>` | `--thinking <low\|medium\|high\|xhigh\|max>` | Verified 2026-07-13 on Pi 0.80.6. `pi --help` advertises `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`; `pi --print --model openai-codex/gpt-5.6-sol --thinking max 'Reply with exactly OK.'` completed successfully. |
 | opencode | `--model <provider/model>` | none for firstmate's interactive launch | Verified on opencode 1.17.6. `opencode run` has `--variant`, but firstmate launches the interactive `opencode --prompt` path, which has no verified effort flag. |
 | kimi | `--model <model>` | none | Verified 2026-07-25 on Kimi Code CLI 0.29.1. |
+| omp | `--model <model>` | `--thinking <low\|medium\|high\|xhigh\|max>` | Verified 2026-07-27 on omp v17.0.9. `omp --help` advertises the same `--thinking` vocabulary as pi plus `off`/`minimal`/`auto`; `omp --model sonnet --thinking low -p "reply with exactly: OK"` completed successfully with a bare space-separated flag (not just `--flag=value`). |
 
 ### Model support discovery
 
@@ -137,6 +138,7 @@ Use the discovery surface in the current authenticated environment because suppo
 | pi | Run `pi --list-models [search]`; Pi's installed `docs/models.md` owns how built-in, extension-registered, and custom provider/model entries reach that list. |
 | grok | Run `grok models`, which lists the models available to the current Grok installation and account. |
 | kimi | Run `kimi provider list --json`, which lists the current provider and model configuration. |
+| omp | Run `omp --model <fuzzy-name>` interactively - `omp --help` documents fuzzy matching (e.g. "opus", "gpt-5.2", or "openai/gpt-5.2") rather than a separate listing subcommand. |
 
 For an unfamiliar harness or model namespace, establish support and provider identity from that harness's authoritative CLI help, model listing, or current documentation rather than guessing from a name or prefix.
 If those sources do not establish the relationship needed for dispatch, fail loudly and report the unresolved candidate.
@@ -155,12 +157,13 @@ Natural language is acceptable if uncertain.
 - pi: no separate verified skill invocation beyond normal command behavior; use natural language if the exact skill command is uncertain.
 - grok: `/<skill>`, for example `/no-mistakes` (same form as claude). Verified end to end: grok discovers the user-level `no-mistakes` skill, `/no-mistakes` invokes it, and grok drives a real `no-mistakes axi run`. Like codex's `$`/`/` popups, typing `/<skill>` opens grok's slash-autocomplete, so a too-fast Enter selects the popup entry instead of sending, and for an argument-taking command (like `/no-mistakes`'s optional task-first argument) that first Enter only expands the popup selection into an argument-hint placeholder rather than submitting - a genuine second Enter is required (see the grok section below for the 2026-07-03 incident and fix). `fm_tmux_submit_core`'s retried Enter (used by `fm-send` on the tmux backend) handles this through the structural composer reader; the herdr backend needed a dedicated fix (`fm_backend_herdr_composer_state`, docs/herdr-backend.md) because its prior delta-based verification false-positived on that same popup-close content change.
 - kimi: `/<skill>`, for example `/no-mistakes`.
+- omp: no separate verified skill invocation beyond normal command behavior; use natural language if the exact skill command is uncertain (same unverified stance as pi, its shared extension host).
 
 ## Submission acknowledgement hazards
 
 A send or key action reporting success is not proof that the intended action happened.
-OpenCode can accept and queue an Enter while leaving text visible, Grok can consume Enter in its slash popup without submitting, and Kimi can silently drop a message sent before readiness even though the send returns success.
-The shared symptom is a healthy-looking pane with no work in progress, so each adapter must verify the observable postcondition that is specific to its TUI.
+OpenCode can accept and queue an Enter while leaving text visible, Grok can consume Enter in its slash popup without submitting, Kimi can silently drop a message sent before readiness even though the send returns success, and omp can accept and act on a real submit (confirmed live: `/exit` produced `Closing session…` in the pane) while `fm-send.sh`'s shared composer verifier still reports the send as unconfirmed - a false negative in the other direction from the others' false positives.
+The shared symptom is a healthy-looking pane with no work in progress, or in omp's case a working pane misreported as a failed send, so each adapter must verify the observable postcondition that is specific to its TUI.
 
 ## claude (VERIFIED; busy signature re-verified 2026-07-25 on Claude Code 2.1.220)
 
@@ -384,3 +387,30 @@ The spinner match covers the full moon-phase glyph set rather than one frame, bu
 Each Kimi crew worktree receives a gitignored `.fm-kimi-turnend` token pointer, and the global hook touches that task's `state/<id>.turn-ended` only when the Stop payload's `cwd`, pointer, and registry entry all agree.
 A guarded silent hook cannot be verified from absence of effect, so prove invocation with an unguarded probe before concluding that the hook did not fire.
 The guarded turn-end signal supplements the pane busy signature, whose locale- and emoji-font-sensitive limits still apply while a turn is running.
+
+## omp (Oh My Pi) (VERIFIED 2026-07-27, omp v17.0.9)
+
+omp is firstmate's own captain-confirmed primary harness, a Pi-compatible wrapper CLI ("Oh My Pi": same `pi.on('turn_end'|'agent_settled', ...)` extension API, same `-e/--extension` loading, same `.pi/extensions/*.ts` auto-discovery once a project is trusted).
+Until this pass, `bin/fm-spawn.sh`'s `launch_template()` had no `omp` case, so a crewmate/scout/secondmate resolving to `omp` (the normal outcome when firstmate's own detected harness is omp and no `config/crew-harness` override exists) failed to spawn at all with "no launch template for harness 'omp'".
+That gap is fixed: `launch_template()`, `model_flag_for_harness`, `effort_flag_for_harness`, the secondmate bare-harness positional disambiguation, and the pi-extension-writing file block all now cover `omp` the same way they cover `pi`.
+
+| Fact | Value |
+|---|---|
+| Busy-pane signature | A rotating braille spinner glyph followed by either a short live activity label or the generic `Working…`, then a trailing `⟨esc⟩` hint, e.g. `⠴ Find relay-by-default decision in reverse-proxy research ⟨esc⟩` or `⠼ Working… ⟨esc⟩`. Idle: that line is absent; only the persistent model/branch/context footer bar remains. |
+| Exit command | `/exit` (typed + Enter) - NOT pi's `/quit`, a genuine difference despite the shared extension host. Prints `Closing session…` then `Resume this session with omp --resume <session-id>` and returns to a bare shell prompt. |
+| Resume | `omp --resume <session-id>` (id printed on exit), matching the documented `--resume=<value>` flag. |
+| Interrupt | Single Escape is the documented affordance (the busy footer explicitly hints `⟨esc⟩`); observed as a hint during a real busy turn but not independently fired-and-confirmed this pass - verify before relying on it for a stuck-crewmate interrupt. |
+| Skill invocation | Not separately verified; use natural language (same stance as pi). |
+| Autonomy | No explicit auto-approve flag was needed in this environment: a crewmate launched with plain `omp __MODELFLAG____EFFORTFLAG__-e __PIEXT__ "..."` (no `--auto-approve`/`--approval-mode`) ran fully autonomously end to end (Glob and Write tool calls, no approval prompt observed). `omp --help` documents `--auto-approve` and `--approval-mode=<always-ask\|write\|yolo>` for an environment where the account's own default approval mode is stricter than this one's; add the flag if a future spawn stalls waiting for approval. |
+| Trust dialog | Not observed in either verification spawn (both launched into already-trusted treehouse-pooled worktrees); unconfirmed whether a first-ever launch in a genuinely untrusted directory shows one. |
+| Turn-end hook | Reuses pi's exact mechanism: `fm-spawn.sh` writes the same `state/<task-id>.pi-ext.ts` (the `pi*|omp*` file-writing case) and passes it via `-e __PIEXT__` (ship/scout) or `-e __PITURNEND__ -e __PIWATCH__` (secondmate). Confirmed live: `state/<id>.turn-ended` was touched after the crewmate's first turn and the wake queue picked it up. |
+| Env marker | omp sets `CLAUDECODE=1` for tool compatibility, which would misidentify it as claude; `bin/fm-harness.sh`'s `detect_own` checks process-ancestry command name `omp` (layer 0) BEFORE the `CLAUDECODE` check for exactly this reason. |
+
+**Known gap: `fm-send.sh` false-negatives on a successful omp submit.** Sending `/exit` to a live omp pane via `fm-send.sh` produced a genuinely successful exit (`Closing session…` visible in the pane, confirmed by peek) but `fm-send.sh` still reported "text not submitted ... delivery unconfirmed" and exited non-zero.
+The shared tmux/herdr composer verifier does not yet recognize omp's pane shape as a positive submit signal.
+Until fixed, treat an omp `fm-send.sh` failure as inconclusive and confirm via `fm-peek.sh` rather than trusting the exit code, the same caution already documented above for OpenCode/Grok/Kimi's own submission hazards.
+
+**Primary-session support predates this crewmate-dispatch fix and is more complete.** `bin/fm-session-lock-lib.sh`'s `FM_HARNESS_RE`, `bin/fm-session-start.sh`'s Pi-extension-loading branch (shared with `pi`), and `docs/supervision-protocols/omp.md` (the emitted primary wake protocol, "omp plugin-based background wake") were already in place before this pass - only crewmate/secondmate dispatch was missing.
+Separately, `extensions/fm-primary-omp-watch.ts` (committed at `767a29a`, a dedicated omp watcher-bridge extension distinct from the shared `.pi/extensions/*.ts` pair) exists in the repo but is not yet wired into `fm-session-start.sh`'s own-session readiness check, which still only looks for `.pi/extensions/fm-primary-pi-watch.ts` and `fm-primary-turnend-guard.ts`.
+A primary omp session may therefore show `OMP_PLUGIN: not loaded` and have no `fm_watch_arm_pi`-equivalent tool available even when that newer extension is present on disk.
+This is a real, separate follow-up (reconcile `fm-session-start.sh`'s detection with whichever extension is the intended current one) - not resolved in this pass, and not a blocker for crewmate/scout/secondmate dispatch, which uses the `.pi/extensions/*.ts` pair unconditionally regardless of what the primary session itself loaded.
