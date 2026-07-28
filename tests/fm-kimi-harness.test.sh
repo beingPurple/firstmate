@@ -27,7 +27,8 @@ test_existing_launch_templates_are_byte_pinned() {
   assert_source_line "        printf '%s' 'pi __MODELFLAG____EFFORTFLAG__-e __PITURNEND__ -e __PIWATCH__ \"\$(__OPINPUT__ encode launch-brief < __BRIEF__)\"'"
   assert_source_line "        printf '%s' 'pi __MODELFLAG____EFFORTFLAG__-e __PIEXT__ \"\$(__OPINPUT__ encode launch-brief < __BRIEF__)\"'"
   assert_source_line "    grok) printf '%s' 'grok --always-approve __MODELFLAG____EFFORTFLAG__\"\$(__OPINPUT__ encode launch-brief < __BRIEF__)\"' ;;"
-  pass "fm-spawn: the five pre-existing adapters' launch templates stay byte-pinned"
+  assert_source_line "    omp) printf '%s' 'omp __MODELFLAG____EFFORTFLAG__--auto-approve \"\$(__OPINPUT__ encode launch-brief < __BRIEF__)\"' ;;"
+  pass "fm-spawn: every pre-existing adapter's launch template stays byte-pinned"
 }
 
 test_tracked_files_have_no_user_absolute_paths() {

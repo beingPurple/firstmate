@@ -457,7 +457,11 @@ launch_template() {
     # launch command - it is a Stop-event hook installed below (global hook +
     # per-task pointer), so the template is identical for ship/scout/secondmate.
     grok) printf '%s' 'grok --always-approve __MODELFLAG____EFFORTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
-    omp) printf '%s' 'omp --model "${FM_OMP_MODEL:-deepseek/deepseek-v4-pro}" --auto-approve "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
+    # omp is Pi-compatible, so its flag surface mirrors pi's: placeholders sit
+    # immediately after the binary, and --auto-approve is its approval bypass.
+    # The firstmate extensions need no -e here because omp auto-discovers them
+    # from the worktree's own .omp/extensions/ directory.
+    omp) printf '%s' 'omp __MODELFLAG____EFFORTFLAG__--auto-approve "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
     # Kimi Code rejects a positional prompt, so it launches bare and receives
     # only an absolute brief pointer after the TUI readiness gate below.
     # Its turn-end signal is a globally configured Stop hook plus a guarded
@@ -606,9 +610,10 @@ effort_flag_for_harness() {
         low|medium|high) printf -- '--reasoning-effort %s ' "$(shell_quote "$effort")" ;;
       esac
       ;;
-    pi)
+    pi|omp)
       # Pi 0.80.6 accepts the full shared effort vocabulary, including max, through
-      # its --thinking flag.
+      # its --thinking flag. omp is Pi-compatible and advertises the same flag with
+      # a superset vocabulary, so both share this arm rather than drift apart.
       case "$effort" in
         low|medium|high|xhigh|max) printf -- '--thinking %s ' "$(shell_quote "$effort")" ;;
       esac
