@@ -88,6 +88,28 @@ Move or delete evidence only after the current owner and regression pointer are 
 After all documentation, review-fix, and lint-fix commits, review the complete branch diff again against those criteria rather than reviewing only the latest commit.
 Run `bin/fm-doc-audience-check.sh`; it enforces classification, README setup routing, local link targets, and owner pointers without keyword-linting legitimate evidence prose.
 
+## Test hygiene
+
+A suite run holds the whole checkout.
+While `bin/fm-test-run.sh` is running, do not edit tracked files, switch branches, or start a second run.
+Branch switches change the files the running scripts are reading, and editing a script mid-run is worse than it looks: bash reads a script incrementally by byte offset, so inserting lines can make it execute a different branch than the one it entered, producing failures that describe nothing real.
+A competing run perturbs timing-sensitive scripts.
+Start the run, then leave the tree alone until it reports.
+
+Reconcile the two counts before trusting a result.
+`FM_TEST_SUMMARY failed=` counts failing scripts and `not ok` lines count failing assertions.
+When they disagree, a script exited non-zero without reporting anything, which is exactly where a real defect hides.
+
+A failing assertion aborts its file, so every later assertion in it silently never runs.
+A fix that clears one failure therefore usually raises the total assertion count as well.
+If it does not, the diagnosis was probably wrong.
+For the same reason, never judge a suite by its failure count alone, and never characterize a failure from the subsystem named in its message: read the line that actually failed, because one broken helper can surface as several unrelated-looking failures across different backends.
+
+A test must not depend on the machine it runs on.
+Ambient state that has silently decided outcomes here includes inherited harness markers, the caller's collation locale, and host-installed tools reached through a fixture's fallback `PATH`.
+Supply what a fixture needs rather than inheriting it, and pick fixture subjects the host cannot shadow.
+This class is invisible in CI, whose container happens to satisfy the assumption, and it surfaces only on a contributor's machine.
+
 ## Repo style rules
 
 - Put one full sentence per line in tracked Markdown.
