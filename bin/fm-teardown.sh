@@ -422,6 +422,12 @@ work_is_landed() {
 
 backlog_refresh_reminder() {
   local pr done_cmd report_path
+  # The backlog tracks work items only, never agents (AGENTS.md section 10), and
+  # a persistent secondmate is never a backlog item. Retiring one must not print
+  # a main-backlog completion reminder naming it, on any backend.
+  if [ "$KIND" = secondmate ]; then
+    return 0
+  fi
   if fm_linear_backend_available "$CONFIG" 2>/dev/null; then
     if [ -n "${LINEAR_ID:-}" ]; then
       "$SCRIPT_DIR/fm-linear.sh" status "$LINEAR_ID" done >/dev/null 2>&1 && printf 'Backlog: %s marked done in Linear\n' "$LINEAR_ID" || printf 'Backlog: %s done — Linear update failed (check fm-linear.sh status "%s" done)\n' "$LINEAR_ID" "$LINEAR_ID"
