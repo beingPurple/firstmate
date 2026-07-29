@@ -382,6 +382,36 @@ test_scout_and_secondmate_scaffold() {
   pass "fm-brief: scout and secondmate code paths still scaffold well-formed briefs"
 }
 
+test_ship_and_scout_carry_dangerous_command_rule() {
+  local home ship scout
+  home="$TMP_ROOT/danger-command-rule-home"
+  mkdir -p "$home/data"
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" danger-ship alpha >/dev/null 2>&1
+  FM_HOME="$home" "$ROOT/bin/fm-brief.sh" danger-scout alpha --scout >/dev/null 2>&1
+  ship="$home/data/danger-ship/brief.md"
+  scout="$home/data/danger-scout/brief.md"
+
+  for brief in "$ship" "$scout"; do
+    assert_grep '8. Never run a destructive, irreversible, or privilege-escalating command:' "$brief" \
+      "brief is missing the numbered dangerous-command rule"
+    # shellcheck disable=SC2016 # Backticks must remain literal in generated Markdown.
+    assert_grep '`rm -rf` and its `rm -r`/`rm -f`' "$brief" \
+      "brief dangerous-command rule must name rm recursive and force variants"
+    # shellcheck disable=SC2016 # Backticks must remain literal in generated Markdown.
+    assert_grep '`sudo`, force-push, hard reset' "$brief" \
+      "brief dangerous-command rule must name privilege escalation and git history rewrites"
+    assert_grep 'Cleaning up your own' "$brief" \
+      "brief dangerous-command rule must reject the cleanup exception"
+    # shellcheck disable=SC2016 # Backticks must remain literal in generated Markdown.
+    assert_grep '`blocked: {the exact command} - {why it is needed}`' "$brief" \
+      "brief dangerous-command rule must require exact-command escalation"
+    assert_grep 'firstmate relays it to the captain, who' "$brief" \
+      "brief dangerous-command rule must keep execution with the captain"
+  done
+  pass "fm-brief.sh: ship and scout scaffolds carry the binding dangerous-command rule"
+}
+
+
 test_script_parses
 test_help_includes_entire_header
 test_ship_modes_generate_clean_briefs
@@ -397,3 +427,4 @@ test_secondmate_marked_request_reporting_contract
 test_pause_verb_override_renders_all_brief_scaffolds
 test_scout_and_secondmate_load_decision_hold_policy
 test_scout_and_secondmate_scaffold
+test_ship_and_scout_carry_dangerous_command_rule

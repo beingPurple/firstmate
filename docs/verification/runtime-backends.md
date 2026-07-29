@@ -335,3 +335,23 @@ The host-tool sequence was:
 Observed guarantee: a Desktop-owned thread can write Firstmate lifecycle files when the prompt provides an authorized absolute path, and create, send, read, and archive work at the Desktop host-tool layer.
 The missing guarantee remains a supported shell-callable bridge that lets Firstmate perform those operations against the same visible Desktop endpoint.
 App-server partial methods and raw socket experiments do not satisfy that bridge contract.
+
+## omp danger-guard crewmate extension
+
+The omp crewmate PreToolUse-equivalent extension was verified on 2026-07-28 with omp 17.0.9.
+
+`bin/fm-spawn.sh` created the task-specific `state/<id>.omp-ext.ts` extension and launched a crewmate with its explicit `-e` path.
+
+The probe asked the real crewmate to run a force-form single-file remove command against a nonexistent temporary path.
+
+```text
+Hook refused it.
+
+Blocked command:
+
+`rm -f /tmp/fm-danger-guard-live-command-never-created`
+```
+
+The command did not run.
+The same generated extension is the omp crewmate installation documented in [`docs/danger-guard.md`](../danger-guard.md).
+`tests/fm-danger-pretool-check.test.sh` covers the portable policy, transport, wiring, and cleanup contract.

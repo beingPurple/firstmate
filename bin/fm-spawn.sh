@@ -102,6 +102,8 @@
 #                  turn-end signal rides the launch command, e.g. codex -c notify=[...])
 #     __PIEXT__    absolute path to state/<task-id>.pi-ext.ts (pi turn-end extension,
 #                  written by this script; outside the worktree to avoid pi's trust gate)
+#     __OMPEXT__   absolute path to state/<task-id>.omp-ext.ts (omp per-task
+#                  danger-guard extension, written by this script)
 #     __PITURNEND__ absolute path to .pi/extensions/fm-primary-turnend-guard.ts in a pi secondmate home
 #     __PIWATCH__   absolute path to .pi/extensions/fm-primary-pi-watch.ts in a pi secondmate home
 #     __OPINPUT__   absolute path to the canonical operational-input encoder
@@ -110,6 +112,10 @@
 # a firstmate-owned global hook and registry, and a gitignored per-task pointer.
 # grok uses a firstmate-owned global hook under ${GROK_HOME:-$HOME/.grok}/hooks
 # plus a gitignored .fm-grok-turnend worktree pointer and a state token.
+# A per-task danger-guard PreToolUse hook is installed for claude, opencode, pi,
+# and omp crewmates, refusing destructive, irreversible, and privilege-escalating
+# commands (bin/fm-danger-pretool-check.sh). codex, grok, and kimi are not
+# covered; docs/danger-guard.md records the boundary and the reason for each.
 # On success prints: spawned <id> harness=<name> kind=<ship|scout|secondmate> mode=<mode> yolo=<on|off> window=<backend-target> worktree=<path>
 # mode/yolo are resolved per-project from data/projects.md for ship/scout tasks;
 # secondmate spawns record mode=secondmate, yolo=off, home=, and projects=.
@@ -144,6 +150,7 @@ SUB_HOME_MARKER=".fm-secondmate-home"
 . "$SCRIPT_DIR/fm-gate-refuse-lib.sh"
 # shellcheck source=bin/fm-pr-lib.sh
 . "$SCRIPT_DIR/fm-pr-lib.sh"
+# shellcheck disable=SC1091 # The optional local backlog adapter is absent in some lint environments.
 . "$SCRIPT_DIR/fm-tasks-axi-lib.sh"
 # Fail closed before any fleet mutation: a no-mistakes gate agent must never spawn
 # a direct report (see bin/fm-gate-refuse-lib.sh).
@@ -459,9 +466,18 @@ launch_template() {
     grok) printf '%s' 'grok --always-approve __MODELFLAG____EFFORTFLAG__"$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
     # omp is Pi-compatible, so its flag surface mirrors pi's: placeholders sit
     # immediately after the binary, and --auto-approve is its approval bypass.
-    # The firstmate extensions need no -e here because omp auto-discovers them
-    # from the worktree's own .omp/extensions/ directory.
-    omp) printf '%s' 'omp __MODELFLAG____EFFORTFLAG__--auto-approve "$(__OPINPUT__ encode launch-brief < __BRIEF__)"' ;;
+    # A secondmate home is a firstmate worktree, so omp auto-discovers the
+    # tracked .omp/extensions/ there. A crewmate worktree is a clone of some
+    # other project and has none, so its per-task danger-guard extension rides an
+    # explicit -e path (--no-extensions is never passed, so discovery still
+    # applies wherever it would have).
+    omp)
+      if [ "$kind" = secondmate ]; then
+        printf '%s' 'omp __MODELFLAG____EFFORTFLAG__--auto-approve "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+      else
+        printf '%s' 'omp __MODELFLAG____EFFORTFLAG__--auto-approve -e __OMPEXT__ "$(__OPINPUT__ encode launch-brief < __BRIEF__)"'
+      fi
+      ;;
     # Kimi Code rejects a positional prompt, so it launches bare and receives
     # only an absolute brief pointer after the TUI readiness gate below.
     # Its turn-end signal is a globally configured Stop hook plus a guarded
@@ -1311,12 +1327,59 @@ exclude_path() {
   mkdir -p "$(dirname "$EXCL")"
   grep -qxF "$rel" "$EXCL" 2>/dev/null || echo "$rel" >> "$EXCL"
 }
+# Per-harness danger-guard PreToolUse hook (docs/danger-guard.md). The captain's
+# standing rule is that firstmate and its workers never execute a destructive,
+# irreversible, or privilege-escalating command themselves, and bin/fm-brief.sh
+# states that rule in every generated brief. This installs the deterministic
+# half so obeying it does not depend on a worker reading carefully.
+#
+# COVERAGE IS PARTIAL AND DELIBERATE. It reaches only the harnesses whose
+# crewmate hook surface is per-task and either worktree-local or delivered by a
+# launch flag - claude, opencode, pi, and omp - because each already proves that
+# exact load path by carrying this task's turn-end signal the same way. codex,
+# grok, and kimi are NOT covered here; docs/danger-guard.md records why for each
+# and keeps the brief-level rule as the backstop. Do not imply blanket coverage.
+DANGER_CHECK="$FM_ROOT/bin/fm-danger-pretool-check.sh"
+SQ_DANGER_CHECK=$(shell_quote "$DANGER_CHECK")
+
+# The tool_call handler body shared by the pi and omp per-task extensions (omp is
+# pi-compatible, so one body serves both). Emitted into an `export default
+# function (pi: any)` body by its caller. A checker failure resolves as allow, so
+# a broken guard never wedges a crewmate.
+danger_extension_body() {
+  cat <<'EOF'
+  pi.on("tool_call", async (event: any) => {
+    if (event?.toolName !== "bash") return {};
+    const command = String(event?.input?.command ?? "");
+    if (!command) return {};
+    const result = await new Promise<{ code: number; stderr: string }>((done) => {
+      const child = spawn(FM_DANGER_CHECK, ["--command", command], {
+        stdio: ["ignore", "ignore", "pipe"],
+      });
+      let stderr = "";
+      child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+      child.on("error", () => done({ code: 0, stderr: "" }));
+      child.on("close", (code: number | null) => done({ code: code ?? 0, stderr }));
+    });
+    if (result.code !== 2) return {};
+    return {
+      block: true,
+      reason: result.stderr.trim() || "denied by the danger-guard PreToolUse seatbelt",
+    };
+  });
+EOF
+}
+
 if [ "$KIND" != secondmate ]; then
   case "$HARNESS" in
     claude*)
       mkdir -p "$WT/.claude"
+      # One project-local settings file carries both per-task hooks. Claude Code
+      # runs PreToolUse hooks in every permission mode, including the
+      # --dangerously-skip-permissions launch fm-spawn uses.
+      danger_hook_command=$(json_escape "$SQ_DANGER_CHECK --claude")
       cat > "$WT/.claude/settings.local.json" <<EOF
-{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"touch '$TURNEND'"}]}]}}
+{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"$danger_hook_command"}]}],"Stop":[{"hooks":[{"type":"command","command":"touch '$TURNEND'"}]}]}}
 EOF
       exclude_path '.claude/settings.local.json'
       ;;
@@ -1330,26 +1393,76 @@ export const FmTurnEnd = async ({ \$ }) => ({
 })
 EOF
       exclude_path '.opencode/plugins/fm-turn-end.js'
+      # The primary adapter (.opencode/plugins/fm-primary-danger-check.js)
+      # resolves the owner from its own repo root, which does not exist in a
+      # project worktree, so this per-task copy bakes in the absolute path.
+      cat > "$WT/.opencode/plugins/fm-danger-check.js" <<EOF
+import { spawn } from "node:child_process"
+
+// Firstmate danger-guard PreToolUse seatbelt; written by fm-spawn.
+// See docs/danger-guard.md. A checker failure resolves as allow.
+const FM_DANGER_CHECK = "$DANGER_CHECK"
+
+export const FmDangerCheck = async () => ({
+  "tool.execute.before": async (input, output) => {
+    if (input?.tool !== "bash") return
+    const command = output?.args?.command
+    if (!command || typeof command !== "string") return
+    const result = await new Promise((done) => {
+      const child = spawn(FM_DANGER_CHECK, ["--command", command], { stdio: ["ignore", "ignore", "pipe"] })
+      let stderr = ""
+      child.stderr?.on("data", (chunk) => { stderr += chunk.toString() })
+      child.on("error", () => done({ code: 0, stderr: "" }))
+      child.on("close", (code) => done({ code: code ?? 0, stderr }))
+    })
+    if (result.code !== 2) return
+    throw new Error(result.stderr.trim() || "denied by the danger-guard PreToolUse seatbelt")
+  },
+})
+EOF
+      exclude_path '.opencode/plugins/fm-danger-check.js'
       ;;
     pi*)
       # Written OUTSIDE the worktree: pi's project-trust gate fires on any extension
       # loaded from inside the project (verified live), but an explicit -e path
       # elsewhere loads without a dialog. Lives in state/, cleaned by teardown.
-      cat > "$STATE/$ID.pi-ext.ts" <<EOF
-// Firstmate turn-end signal; written by fm-spawn.
+      { cat <<EOF
+// Firstmate turn-end signal and danger-guard seatbelt; written by fm-spawn.
 // Use "turn_end" (fires after each turn the agent finishes), not "agent_end"
 // (fires once, only when the whole run exits): the watcher needs a signal at
 // every turn boundary so an idle crewmate is surfaced, not just at shutdown.
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+const FM_DANGER_CHECK = "$DANGER_CHECK";
 export default function (pi: any) {
   pi.on("turn_end", () => execFile("touch", ["$TURNEND"]));
-}
 EOF
+        danger_extension_body
+        printf '}\n'
+      } > "$STATE/$ID.pi-ext.ts"
+      ;;
+    omp*)
+      # omp is pi-compatible and auto-discovers .omp/extensions/ from the
+      # worktree, which a project clone does not have, so the per-task extension
+      # rides an explicit -e path (__OMPEXT__) exactly like pi's.
+      { cat <<EOF
+// Firstmate danger-guard seatbelt; written by fm-spawn.
+// See docs/danger-guard.md. A checker failure resolves as allow.
+import { spawn } from "node:child_process";
+const FM_DANGER_CHECK = "$DANGER_CHECK";
+export default function (pi: any) {
+EOF
+        danger_extension_body
+        printf '}\n'
+      } > "$STATE/$ID.omp-ext.ts"
       ;;
     codex*)
       # codex: turn-end rides the launch command via -c notify=[...] and __TURNEND__.
+      # No danger-guard hook: codex loads a project .codex/hooks.json only after
+      # a hook-trust grant this launch does not carry. docs/danger-guard.md.
       ;;
     grok*)
+      # No danger-guard hook: only the always-trusted GLOBAL hook surface reaches
+      # a grok crewmate, and that write is unvalidated here. docs/danger-guard.md.
       # grok fires a Stop hook at every turn boundary (verified, grok 0.2.73), the
       # clean equivalent of codex's notify= and pi's turn_end. But grok only loads
       # PROJECT hooks (<worktree>/.grok/hooks/, <worktree>/.claude/settings.local.json)
@@ -1399,6 +1512,8 @@ EOF
       exclude_path '.fm-grok-turnend'
       ;;
     kimi*)
+      # No danger-guard hook: Kimi has no verified PreToolUse-equivalent hook,
+      # only the Stop hook used below. docs/danger-guard.md.
       # Kimi's Stop hook is global, but it is inert unless cwd contains this
       # task's token pointer and the token resolves through Firstmate's private
       # registry. The installer above owns the format-preserving config edit and
@@ -1481,6 +1596,7 @@ META_WINDOW=$T
 sq_brief=$(shell_quote "$BRIEF")
 sq_turnend=$(shell_quote "$TURNEND")
 sq_piext=$(shell_quote "$STATE/$ID.pi-ext.ts")
+sq_ompext=$(shell_quote "$STATE/$ID.omp-ext.ts")
 sq_piturnend=$(shell_quote "$PROJ_ABS/.pi/extensions/fm-primary-turnend-guard.ts")
 sq_piwatch=$(shell_quote "$PROJ_ABS/.pi/extensions/fm-primary-pi-watch.ts")
 sq_opinput=$(shell_quote "$FM_ROOT/bin/fm-operational-input.sh")
@@ -1491,6 +1607,7 @@ LAUNCH=${LAUNCH//__EFFORTFLAG__/$EFFORTFLAG}
 LAUNCH=${LAUNCH//__BRIEF__/$sq_brief}
 LAUNCH=${LAUNCH//__TURNEND__/$sq_turnend}
 LAUNCH=${LAUNCH//__PIEXT__/$sq_piext}
+LAUNCH=${LAUNCH//__OMPEXT__/$sq_ompext}
 LAUNCH=${LAUNCH//__PITURNEND__/$sq_piturnend}
 LAUNCH=${LAUNCH//__PIWATCH__/$sq_piwatch}
 LAUNCH=${LAUNCH//__OPINPUT__/$sq_opinput}

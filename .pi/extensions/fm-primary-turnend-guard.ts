@@ -126,6 +126,13 @@ export default function (pi: ExtensionAPI) {
     if (event.type !== "tool_call" || event.toolName !== "bash") return {};
     const command = String((event.input as { command?: unknown })?.command ?? "");
     if (!command) return {};
+    const dangerResult = await runChecker("fm-danger-pretool-check.sh", command);
+    if (dangerResult.code === 2) {
+      return {
+        block: true,
+        reason: dangerResult.stderr.trim() || "denied by the danger-guard PreToolUse seatbelt",
+      };
+    }
     const cdResult = await runCdCheck(command);
     if (cdResult.code === 2) {
       return { block: true, reason: cdResult.stderr.trim() || "denied by the cd-guard PreToolUse seatbelt" };

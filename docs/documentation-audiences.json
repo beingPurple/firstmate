@@ -100,6 +100,10 @@
     {
       "source": "docs/codex-app-backend.md",
       "target": "docs/verification/runtime-backends.md"
+    },
+    {
+      "source": "docs/danger-guard.md",
+      "target": "docs/verification/runtime-backends.md"
     }
   ],
   "surfaces": [
@@ -209,6 +213,10 @@
     },
     {
       "path": "docs/cd-guard.md",
+      "audience": "maintainer-architecture"
+    },
+    {
+      "path": "docs/danger-guard.md",
       "audience": "maintainer-architecture"
     },
     {
