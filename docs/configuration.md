@@ -47,6 +47,8 @@ Issues live at `https://linear.app/xandria-wiki`.
 Session-start prints a compact listing from `fm-linear.sh list`.
 Teardown reminds to mark done via `fm-linear.sh status <id> done`.
 `fm-backlog-handoff.sh` and structured captain holds in `fm-decision-hold.sh` are not supported with linear; use the Linear GUI.
+`fm-decision-hold.sh` decides on the configured backend rather than on live reachability, so a `linear` home refuses every subcommand whether or not Linear answers, and an absent `LINEAR_API_KEY` never downgrades a captain decision into a local `data/backlog.md` write.
+Its script header owns the exact refusals; [`docs/decision-hold-lifecycle.md`](decision-hold-lifecycle.md) records the mechanism and its regression evidence.
 
 ### Tasks-axi (compatibility)
 

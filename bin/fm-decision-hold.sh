@@ -37,6 +37,17 @@
 # It writes the captain decision and routed identities into the hold body, clears
 # those dependency edges, and only then marks the hold Done. A failure before the
 # final step leaves the captain hold open.
+#
+# Every subcommand runs behind a backlog-backend guard that decides on the
+# CONFIGURED backend in config/backlog-backend, never on live reachability.
+# `tasks-axi` (also the absent-file default) and `manual` proceed; `manual`
+# governs only routine hand-edited backlog work, not these structured holds.
+# `linear` always refuses, whether or not Linear answers, because Linear has no
+# structured hold primitive; the refusal names LINEAR_API_KEY, never its value,
+# when the credential is what makes Linear unreachable. Any other value, or an
+# unreadable or malformed config entry refuses as undeterminable rather than
+# falling back to a local write. `--help` is exempt because printing usage writes
+# nothing.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -454,10 +465,55 @@ command_resolve() {
   printf 'resolved: %s -> %s\n' "$id" "$routed"
 }
 
-if fm_linear_backend_available "$CONFIG" 2>/dev/null; then
-  printf 'decision-hold: linear backend does not support structured captain holds yet. Use Linear GUI to hold/unhold issues.\n' >&2
-  exit 1
-fi
+# Backlog-backend guard, above the dispatch so it covers every subcommand.
+# It decides on the CONFIGURED backend and never on live reachability. Deciding
+# on reachability silently misrouted captain decisions: a home whose backlog is
+# Linear, invoked without LINEAR_API_KEY, failed the probe, fell through to the
+# tasks-axi path, wrote the hold into this home's local data/backlog.md, and
+# reported success. An undeterminable backend refuses for the same reason; this
+# guard never guesses and never falls back.
+require_supported_backlog_backend() {
+  local backend_file="$CONFIG/backlog-backend" backend refusal_tail
+  refusal_tail='
+Refusing: a captain decision is never written to the local data/backlog.md in this home as a fallback.
+Linear does not support structured captain holds yet either, so record the decision as a Linear issue and hold it in the Linear GUI.'
+
+  if [ -e "$backend_file" ] || [ -L "$backend_file" ]; then
+    [ -f "$backend_file" ] || fail "the backlog backend cannot be determined: $backend_file is not a regular file.
+Refusing rather than guessing a backend for a captain decision."
+    [ -r "$backend_file" ] || fail "the backlog backend cannot be determined: $backend_file exists but is not readable.
+Refusing rather than guessing a backend for a captain decision."
+  fi
+  backend=$(fm_backlog_backend_value "$CONFIG") \
+    || fail "the backlog backend cannot be determined: $backend_file could not be read.
+Refusing rather than guessing a backend for a captain decision."
+  case "$backend" in
+    tasks-axi|manual)
+      return 0
+      ;;
+    linear)
+      if fm_linear_backend_available "$CONFIG" 2>/dev/null; then
+        fail "the configured backlog backend is linear, which does not support structured captain holds yet.
+Record the decision as a Linear issue and hold it in the Linear GUI."
+      fi
+      if [ -n "${LINEAR_API_KEY:-}" ]; then
+        fail "the configured backlog backend is linear, but Linear is unreachable from this process while LINEAR_API_KEY is set, so the credential may be invalid or Linear is unavailable.${refusal_tail}"
+      fi
+      fail "the configured backlog backend is linear, but Linear is unreachable from this process: LINEAR_API_KEY is absent from this environment.${refusal_tail}"
+      ;;
+    *)
+      fail "the backlog backend cannot be determined: $backend_file selects \"$backend\", which is not linear, tasks-axi, or manual.
+Refusing rather than guessing a backend for a captain decision."
+      ;;
+  esac
+}
+
+# --help stays readable on any backend: the skill points at it as the syntax
+# owner, and printing usage writes nothing to any backlog.
+case "${1:-}" in
+  -h|--help) : ;;
+  *) require_supported_backlog_backend ;;
+esac
 
 case "${1:-}" in
   id) shift; command_id "$@" ;;

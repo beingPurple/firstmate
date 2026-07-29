@@ -9,6 +9,13 @@ This document records the deterministic mechanism, structured surfaces, and priv
 The command runs tasks-axi in the active `FM_HOME`, so the existing backlog remains the only durable work database and a secondmate-owned decision stays in the secondmate home.
 It never reads report bodies, review artifacts, terminal output, or chat.
 
+Every subcommand runs behind a backlog-backend guard placed above the dispatch.
+The guard decides on the backend configured in `config/backlog-backend`, never on whether that backend answers right now.
+`tasks-axi`, which is also the absent-file default, and `manual` proceed, because `manual` governs only routine hand-edited backlog work and not these structured holds.
+`linear` refuses whether or not the reachability probe succeeds, and an unreadable, non-file, or unrecognized configuration refuses as undeterminable rather than falling back to a local write.
+The refusal names `LINEAR_API_KEY`, never its value, when the absent credential is what makes Linear unreachable, so the reader can tell a configuration problem from Linear's missing structured hold primitive.
+`--help` is exempt because printing usage writes nothing.
+
 The `hold` subcommand maps an originating work id and stable decision key to `<origin-id>-decision-<decision-key>`.
 It creates a kind `captain` backlog item when absent and invokes `tasks-axi hold <id> --reason <reason> --kind captain` on every retry.
 It rejects an identity collision, a changed title, and attempts to reopen an already resolved identity.
@@ -88,4 +95,29 @@ $ git diff --check
 
 $ for test_script in tests/*.test.sh; do bash "$test_script"; done
 ALL 71 TEST SCRIPTS PASSED
+```
+
+### Configured Linear refusal regression
+
+Verification date: 2026-07-28.
+The regression fixture configures `linear`, stubs a failed Linear reachability probe, unsets `LINEAR_API_KEY`, drives `id`, `hold`, `complete`, `verify`, and `resolve`, and confirms that no command changes the local backlog or completion attestation.
+It separately stubs a successful Linear probe, confirms the unsupported-backend refusal is distinct from the missing-credential refusal, confirms `tasks-axi` and `manual` retain structured hold registration, and confirms an unrecognized, unreadable, or non-file backend config refuses.
+The changed script and test pass the pinned ShellCheck invocation; the repository-wide `bin/fm-lint.sh` still fails on pre-existing diagnostics in untouched `bin/fm-tasks-axi-lib.sh`, `bin/fm-migrate-to-linear.sh`, and `bin/fm-teardown.sh`.
+
+```text
+$ bash tests/fm-decision-hold-lifecycle.test.sh
+ok - an unreachable linear backend refuses every subcommand and never writes locally
+ok - a reachable linear backend refuses as unsupported, distinctly from unreachable
+ok - tasks-axi and manual backends keep registering structured captain holds
+ok - an undeterminable backlog backend refuses instead of guessing
+ok - --help remains the syntax owner on a refusing backend
+
+$ bash tests/fm-backlog-handoff.test.sh
+ALL TESTS PASSED
+
+$ bin/fm-lint.sh bin/fm-decision-hold.sh tests/fm-decision-hold-lifecycle.test.sh
+fm-lint.sh: ShellCheck 0.11.0 (pinned 0.11.0)
+
+$ git diff --check
+(no output)
 ```

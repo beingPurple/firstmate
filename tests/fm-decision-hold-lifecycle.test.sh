@@ -550,6 +550,223 @@ test_resolve_matches_quoted_blocked_by_edges() {
   pass "resolve matches first/middle/last in quoted blocked_by and rejects a genuinely absent id"
 }
 
+# --- backlog-backend guard --------------------------------------------------
+#
+# The guard above the dispatch must decide on the CONFIGURED backend, never on
+# live reachability. These fixtures never touch the network: a stub curl decides
+# whether the Linear probe succeeds, and the no-credential cases strip an
+# inherited LINEAR_API_KEY so the host's own environment cannot decide the case.
+
+set_backlog_backend() {  # <home> <value>
+  printf '%s\n' "$2" > "$1/config/backlog-backend"
+}
+
+fake_curl() {  # <home> <reachable|unreachable>
+  local home=$1 mode=$2
+  if [ "$mode" = reachable ]; then
+    cat > "$home/fakebin/curl" <<'SH'
+#!/usr/bin/env bash
+printf '{"data":{"viewer":{"id":"fixture","name":"Fixture Viewer"}}}\n'
+SH
+  else
+    # curl exit 7 is "failed to connect to host".
+    cat > "$home/fakebin/curl" <<'SH'
+#!/usr/bin/env bash
+exit 7
+SH
+  fi
+  chmod +x "$home/fakebin/curl"
+}
+
+run_decisions_without_key() {  # <home> <command args...>
+  local home=$1
+  shift
+  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
+    FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_CONFIG_OVERRIDE="$home/config" \
+    env -u LINEAR_API_KEY "$ROOT/bin/fm-decision-hold.sh" "$@"
+}
+
+run_decisions_with_key() {  # <home> <command args...>
+  local home=$1
+  shift
+  PATH="$home/fakebin:$PATH" REAL_TASKS_AXI="$TASKS_AXI_BIN" \
+    FM_HOME="$home" FM_STATE_OVERRIDE="$home/state" FM_DATA_OVERRIDE="$home/data" \
+    FM_CONFIG_OVERRIDE="$home/config" \
+    LINEAR_API_KEY=fixture-key-not-a-real-credential \
+    "$ROOT/bin/fm-decision-hold.sh" "$@"
+}
+
+make_guard_home() {  # <name>
+  local home id=sample-linear-review
+  home=$(make_home "$1")
+  mkdir -p "$home/data/$id"
+  tasks_in "$home" add "$id" "Investigate sample linear routing" --kind scout --repo sample --start >/dev/null \
+    || fail "could not create backend-guard investigation fixture"
+  write_origin_meta "$home" "$id"
+  printf 'done: report and visual review complete\n' > "$home/state/$id.status"
+  printf '# Sample linear review\n\nThe captain still needs to choose route north or route south.\n' \
+    > "$home/data/$id/report.md"
+  printf 'Use route north for the sample system.\n' > "$home/decision.txt"
+  printf '%s\n' "$home"
+}
+
+backlog_digest() {  # <home>
+  shasum -a 256 "$1/data/backlog.md" | awk '{print $1}'
+}
+
+# Every subcommand sits behind the guard, so drive all five against one home.
+guard_subcommand_specs() {  # <origin-id> <decision-file>
+  printf '%s\n' \
+    "id $1 route" \
+    "hold $1 route --title Route --reason pending --repo sample" \
+    "complete $1 route" \
+    "verify $1" \
+    "resolve $1 route --decision-file $2 --routed-to sample-route-implementation"
+}
+
+# The regression: a Linear home whose credential is absent used to fail the live
+# probe, fall through to the tasks-axi path, and write the captain decision into
+# this home's local backlog while reporting success.
+test_unreachable_linear_backend_refuses_instead_of_writing_locally() {
+  local home id=sample-linear-review before after spec
+  home=$(make_guard_home linear-unreachable)
+  set_backlog_backend "$home" linear
+  fake_curl "$home" unreachable
+  before=$(backlog_digest "$home")
+
+  while IFS= read -r spec; do
+    # shellcheck disable=SC2086
+    if run_decisions_without_key "$home" $spec > "$home/guard.out" 2> "$home/guard.err"; then
+      fail "unreachable linear backend did not refuse: $spec"
+    fi
+    assert_grep "backlog backend is linear" "$home/guard.err" \
+      "refusal must name the configured backend: $spec"
+    assert_grep "LINEAR_API_KEY is absent" "$home/guard.err" \
+      "refusal must name the missing credential: $spec"
+    assert_grep "unreachable from this process" "$home/guard.err" \
+      "refusal must distinguish unreachable from unsupported: $spec"
+    assert_no_grep "fixture-key-not-a-real-credential" "$home/guard.err" \
+      "refusal must never reveal a credential value: $spec"
+  done <<EOF
+$(guard_subcommand_specs "$id" "$home/decision.txt")
+EOF
+
+  after=$(backlog_digest "$home")
+  [ "$before" = "$after" ] || fail "an unreachable linear backend wrote into the local backlog"
+  assert_no_grep "$id-decision-route" "$home/data/backlog.md" \
+    "a captain hold was misrouted into the local backlog"
+  assert_no_grep "decisions_reviewed=1" "$home/state/$id.meta" \
+    "a refused completion recorded a false attestation"
+  pass "an unreachable linear backend refuses every subcommand and never writes locally"
+}
+
+test_reachable_linear_backend_refuses_as_unsupported() {
+  local home id=sample-linear-review before after
+  home=$(make_guard_home linear-reachable)
+  set_backlog_backend "$home" linear
+  fake_curl "$home" reachable
+  before=$(backlog_digest "$home")
+
+  if run_decisions_with_key "$home" hold "$id" route \
+    --title Route --reason pending --repo sample > "$home/guard.out" 2> "$home/guard.err"; then
+    fail "reachable linear backend did not refuse a structured captain hold"
+  fi
+  assert_grep "does not support structured captain holds yet" "$home/guard.err" \
+    "reachable refusal must state the unsupported contract"
+  assert_no_grep "LINEAR_API_KEY" "$home/guard.err" \
+    "reachable refusal must not blame a credential"
+  assert_no_grep "unreachable" "$home/guard.err" \
+    "reachable refusal must not claim Linear is unreachable"
+  assert_no_grep "fixture-key-not-a-real-credential" "$home/guard.err" \
+    "refusal must never reveal a credential value"
+
+  after=$(backlog_digest "$home")
+  [ "$before" = "$after" ] || fail "a reachable linear backend wrote into the local backlog"
+  pass "a reachable linear backend refuses as unsupported, distinctly from unreachable"
+}
+
+test_configured_tasks_axi_and_manual_backends_still_register_holds() {
+  local home id=sample-linear-review hold_id
+  home=$(make_guard_home backend-supported)
+
+  set_backlog_backend "$home" tasks-axi
+  hold_id=$(run_decisions "$home" hold "$id" route \
+    --title Route --reason pending --repo sample) \
+    || fail "the tasks-axi backend no longer registers captain holds"
+  [ "$hold_id" = "$id-decision-route" ] || fail "tasks-axi hold identity changed: $hold_id"
+  assert_grep "$id-decision-route" "$home/data/backlog.md" \
+    "the tasks-axi backend did not write the hold"
+
+  # manual governs routine hand-edited backlog work, not these structured holds.
+  set_backlog_backend "$home" manual
+  hold_id=$(run_decisions "$home" hold "$id" access \
+    --title Access --reason pending --repo sample) \
+    || fail "the manual backend no longer registers captain holds"
+  [ "$hold_id" = "$id-decision-access" ] || fail "manual hold identity changed: $hold_id"
+  pass "tasks-axi and manual backends keep registering structured captain holds"
+}
+
+test_indeterminate_backend_refuses() {
+  local home directory_home id=sample-linear-review before after directory_before directory_after
+  home=$(make_guard_home backend-indeterminate)
+  before=$(backlog_digest "$home")
+
+  # A near-miss value is exactly the silent-misroute class: it is not `linear`,
+  # so a fall-through default would write the captain decision locally.
+  set_backlog_backend "$home" Linear
+  if run_decisions "$home" hold "$id" route \
+    --title Route --reason pending --repo sample > "$home/guard.out" 2> "$home/guard.err"; then
+    fail "an unrecognized backlog backend did not refuse"
+  fi
+  assert_grep "cannot be determined" "$home/guard.err" \
+    "unrecognized backend must refuse as undeterminable"
+
+  # A separate fresh fixture keeps backlog-backend absent from creation, so this
+  # non-file configuration test never deletes or replaces fixture state.
+  directory_home=$(make_guard_home backend-nonfile)
+  mkdir "$directory_home/config/backlog-backend"
+  directory_before=$(backlog_digest "$directory_home")
+  if run_decisions "$directory_home" hold "$id" route \
+    --title Route --reason pending --repo sample > "$directory_home/directory.out" 2> "$directory_home/directory.err"; then
+    fail "a non-file backlog-backend configuration did not refuse"
+  fi
+  assert_grep "is not a regular file" "$directory_home/directory.err" \
+    "non-file backend config must refuse as undeterminable"
+  directory_after=$(backlog_digest "$directory_home")
+  [ "$directory_before" = "$directory_after" ] \
+    || fail "a non-file backend configuration wrote into the local backlog"
+
+  if [ "$(id -u)" != 0 ]; then
+    printf '%s\n' tasks-axi > "$home/config/backlog-backend"
+    chmod 000 "$home/config/backlog-backend"
+    if run_decisions "$home" hold "$id" route \
+      --title Route --reason pending --repo sample > "$home/unreadable.out" 2> "$home/unreadable.err"; then
+      chmod 644 "$home/config/backlog-backend"
+      fail "an unreadable backlog-backend file did not refuse"
+    fi
+    assert_grep "cannot be determined" "$home/unreadable.err" \
+      "unreadable backend config must refuse as undeterminable"
+    chmod 644 "$home/config/backlog-backend"
+  fi
+
+  after=$(backlog_digest "$home")
+  [ "$before" = "$after" ] || fail "an undeterminable backend wrote into the local backlog"
+  pass "an undeterminable backlog backend refuses instead of guessing"
+}
+
+test_help_stays_readable_on_a_linear_home() {
+  local home out
+  home=$(make_guard_home linear-help)
+  set_backlog_backend "$home" linear
+  fake_curl "$home" unreachable
+  out=$(run_decisions_without_key "$home" --help) \
+    || fail "--help must stay readable when the backend refuses every subcommand"
+  assert_contains "$out" "fm-decision-hold.sh hold <origin-id> <decision-key>" \
+    "--help must still print the syntax the policy skill points at"
+  pass "--help remains the syntax owner on a refusing backend"
+}
+
 test_uninventoried_report_decision_refuses_completion
 
 test_scout_teardown_always_requires_inventory_verification
@@ -560,3 +777,8 @@ test_none_inventory_and_resolved_prose_do_not_create_holds
 test_terminal_single_owner_status_decision_does_not_block_empty_inventory
 test_secondmate_hold_stays_in_authoritative_home
 test_resolve_matches_quoted_blocked_by_edges
+test_unreachable_linear_backend_refuses_instead_of_writing_locally
+test_reachable_linear_backend_refuses_as_unsupported
+test_configured_tasks_axi_and_manual_backends_still_register_holds
+test_indeterminate_backend_refuses
+test_help_stays_readable_on_a_linear_home
