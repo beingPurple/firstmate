@@ -116,12 +116,32 @@ grok 0.2.103 (89c3d36fb6f1) [stable]
 | OpenCode | `FM_OPENCODE_LIVE_E2E=1 tests/fm-opencode-primary-live-e2e.test.sh` | A verified successor existed before prompt handling, with no model re-arm or turn-end fallback. |
 | Pi | `FM_PI_LIVE_E2E=1 tests/fm-pi-primary-live-e2e.test.sh` | One initial tool call led to extension-owned successors and clean child retirement on exit. |
 | Grok | `FM_GROK_LIVE_E2E=1 tests/fm-grok-continuity-live-e2e.test.sh` | Native task completion surfaced the actionable close and the cycle ledger recorded `reason=actionable-signal`. |
+The isolated OMP extension fixture ran on 2026-07-31 against OMP 17.0.9 with Node v26.5.0.
+It creates two terminal status signals, observes the successor beacon before each follow-up, and requires the second delivery without a manual re-arm.
+
+```sh
+tests/fm-omp-watch-extension.test.sh
+```
+
+```text
+ok - omp error handler clears child
+ok - omp retry-exhaustion clears child
+ok - omp liveness probe rejects dead child and re-arms
+ok - omp legitimate live-child no-op returns unchanged
+ok - omp replacement session re-arms itself and a retired activation stays refused
+ok - omp actionable closes restore verified successors before sequential follow-ups
+
+--- Results ---
+All tests passed.
+```
+
 
 Pi 0.81.1 repeated the continuity and clean-exit lifecycle on 2026-07-23 after the Calm presentation changes.
 
 Deterministic entry points:
 
 ```sh
+tests/fm-omp-watch-extension.test.sh
 tests/fm-pi-watch-extension.test.sh
 tests/fm-watcher-lock.test.sh
 tests/fm-subagent-pretool-check.test.sh

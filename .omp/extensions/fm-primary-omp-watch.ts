@@ -204,15 +204,26 @@ function startArm(
       if (settled) return;
       settled = true;
       const result = classifyClose(stdout, stderr, closeCode, closeSignal);
-      if (owner.child === armChild && generationIsLive(owner)) {
-        if (result.kind === "actionable") {
-          void sendWake(result.message);
-        } else {
-          void scheduleRetry(owner, result.message, armChild.pid ? String(armChild.pid) : undefined);
-        }
-      }
+      const predecessorArmPid = armChild.pid ? String(armChild.pid) : "";
+      const ownsClosingArm = owner.child === armChild && generationIsLive(owner);
       releaseChild();
       resolveClose();
+      if (!ownsClosingArm) return;
+      if (result.kind === "actionable") {
+        owner.retryFailures = 0;
+        void (async () => {
+          const restorationFailure = await restoreAfterActionableClose(owner, predecessorArmPid);
+          if (!generationIsLive(owner)) return;
+          const message = restorationFailure
+            ? `${result.message}\n\n${restorationFailure}`
+            : result.message;
+          await sendWake(message);
+        })().catch(() => {
+          // Delivery errors never block continuity restoration.
+        });
+      } else {
+        void scheduleRetry(owner, result.message, predecessorArmPid);
+      }
     });
   });
 
