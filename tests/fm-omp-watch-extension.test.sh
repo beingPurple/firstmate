@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Tests for the omp primary watcher extension, covering the six
-# stale-ownership regression cases enumerated in the omp-watcher-continuity
-# investigation report.
+# Tests for the omp primary watcher extension, covering the stale-ownership
+# regression cases enumerated in the omp-watcher-continuity investigation report
+# plus the actionable-close continuity ordering and its bounded failure paths.
 set -u
 
 # shellcheck source=tests/lib.sh
@@ -151,7 +151,9 @@ test_omp_liveness_probe_rejects_dead_child() {
 printf '%s\n' "$$" > "${FM_PID_FILE:?}"
 printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
 trap 'exit 0' TERM INT
-while sleep 1; do :; done
+# Keep the inherited stdout pipe out of the sleep child so a kill of this script
+# closes the pipe at once, exactly as the real arm wrapper's redirected fork does.
+while sleep 0.05 >/dev/null 2>&1; do :; done
 SH
   chmod +x "$repo/bin/fm-watch-arm.sh"
   out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_PID_FILE="$pid_file" FM_WATCH_REARM_RETRY_LIMIT=1 node --input-type=module 2>&1 <<'EOF'
@@ -171,7 +173,7 @@ const pi = {
   sendUserMessage: async () => {},
 };
 const waitForReplacement = async (predecessorPid) => {
-  for (let i = 0; i < 100; i += 1) {
+  for (let i = 0; i < 500; i += 1) {
     if (existsSync(process.env.FM_PID_FILE)) {
       const successorPid = parseInt(readFileSync(process.env.FM_PID_FILE, "utf8").trim());
       if (successorPid > 0 && successorPid !== predecessorPid) return successorPid;
@@ -428,7 +430,7 @@ while [ ! -e "${FM_STOP_FILE:?}" ]; do
     last_line=""
     while IFS= read -r line; do last_line=$line; done < "$FM_PROBE_STATUS"
     if [[ "$last_line" == done:* ]]; then
-      printf 'watcher: terminal signal arm=%s\n' "$arm_id"
+      printf 'signal: terminal wake arm=%s\n' "$arm_id"
       exit 0
     fi
     initial_lines=$current_lines
@@ -486,8 +488,11 @@ const first = deliveries[0];
 if (first.beacon !== "arm=2" || first.arms !== 2) {
   throw new Error(`first follow-up arrived before successor beacon: beacon=${first.beacon} arms=${first.arms}`);
 }
-if (first.options?.deliverAs !== "followUp" || !first.content.includes("watcher: started arm=1")) {
+if (first.options?.deliverAs !== "followUp" || !first.content.includes("signal: terminal wake arm=1")) {
   throw new Error("first actionable close was not delivered as the original follow-up");
+}
+if (first.content.includes("watcher: started")) {
+  throw new Error("first follow-up carried the start banner instead of the wake reason");
 }
 
 appendFileSync(process.env.FM_PROBE_STATUS, "done: second terminal signal\n");
@@ -496,7 +501,7 @@ const second = deliveries[1];
 if (second.beacon !== "arm=3" || second.arms !== 3) {
   throw new Error(`second terminal signal was not detected by one successor: beacon=${second.beacon} arms=${second.arms}`);
 }
-if (second.options?.deliverAs !== "followUp" || !second.content.includes("watcher: started arm=2")) {
+if (second.options?.deliverAs !== "followUp" || !second.content.includes("signal: terminal wake arm=2")) {
   throw new Error("second actionable close was not delivered as the original follow-up");
 }
 
@@ -509,6 +514,182 @@ EOF
   pass "omp actionable closes restore verified successors before sequential follow-ups"
 }
 
+# --- Test 7: a started-then-FAILED cycle is a failure, not an actionable wake ---
+#
+# bin/fm-watch-arm.sh prints its `watcher: started` banner as soon as the cycle is
+# established, so classifying on that banner would make every degraded cycle look
+# actionable and drive an unbounded restore-and-wake loop. Only the wake reason
+# lines are actionable; a started cycle that then reports FAILED must enter the
+# bounded retry instead.
+test_omp_started_then_failed_close_retries() {
+  local repo home plugin arm_log out status
+  repo="$TMP_ROOT/omp-started-failed-root"
+  home="$TMP_ROOT/omp-started-failed-home"
+  arm_log="$TMP_ROOT/omp-started-failed-arms.log"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_omp_watch_extension_fixture "$repo"
+  plugin="$repo/.omp/extensions/fm-primary-omp-watch.ts"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'arm\n' >> "${FM_ARM_LOG:?}"
+printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+printf 'watcher: FAILED - watcher cycle exited 1 without an actionable reason\n'
+exit 1
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$arm_log" FM_WATCH_REARM_RETRY_BASE_MS=25 FM_WATCH_REARM_RETRY_MAX_MS=25 FM_WATCH_REARM_RETRY_LIMIT=2 node --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+let tool = null;
+const deliveries = [];
+const pi = {
+  on() {},
+  registerCommand() {},
+  registerTool(candidate) {
+    if (candidate.name === "fm_watch_arm_omp") tool = candidate;
+  },
+  sendUserMessage: async (content) => {
+    deliveries.push(content);
+  },
+};
+const armCount = () => {
+  if (!existsSync(process.env.FM_ARM_LOG)) return 0;
+  const body = readFileSync(process.env.FM_ARM_LOG, "utf8").trim();
+  return body ? body.split("\n").length : 0;
+};
+const waitFor = async (description, predicate) => {
+  for (let i = 0; i < 500; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for ${description}`);
+};
+
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await tool.execute({}, undefined, undefined, {});
+
+// One initial arm plus exactly two bounded retries, then a single typed failure.
+await waitFor("retry exhaustion", () => deliveries.length > 0);
+await new Promise((resolve) => setTimeout(resolve, 200));
+if (armCount() !== 3) {
+  throw new Error(`started-then-FAILED closes spawned ${armCount()} arm children instead of 3`);
+}
+if (deliveries.length !== 1) {
+  throw new Error(`started-then-FAILED closes delivered ${deliveries.length} wakes instead of 1`);
+}
+if (!deliveries[0].includes("retry exhausted")) {
+  throw new Error(`degraded cycle was not surfaced as a retry exhaustion: ${deliveries[0]}`);
+}
+const afterExhaustion = await tool.execute({}, undefined, undefined, {});
+if (afterExhaustion.content[0]?.text.includes("already owns an arm child")) {
+  throw new Error(`retry exhaustion left stale ownership: ${afterExhaustion.content[0]?.text}`);
+}
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "omp started-then-FAILED closes must retry within bounds instead of waking"
+  [ -z "$out" ] || fail "omp started-then-FAILED test printed output: $out"
+  pass "omp started-then-FAILED close retries within bounds without a wake loop"
+}
+
+# --- Test 8: session_start recovers after retry exhaustion cleared arm state ---
+#
+# Retry exhaustion releases the arm child and leaves no scheduled retry, so the
+# next session activation must arm again on its own rather than inheriting stale
+# ownership from the exhausted generation.
+test_omp_session_restart_resets_state() {
+  local repo home plugin arm_log stop out status
+  repo="$TMP_ROOT/omp-session-restart-root"
+  home="$TMP_ROOT/omp-session-restart-home"
+  arm_log="$TMP_ROOT/omp-session-restart-arms.log"
+  stop="$TMP_ROOT/omp-session-restart.stop"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_omp_watch_extension_fixture "$repo"
+  plugin="$repo/.omp/extensions/fm-primary-omp-watch.ts"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+printf 'arm\n' >> "${FM_ARM_LOG:?}"
+printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+trap 'exit 0' TERM INT
+# A clean exit with no wake reason is an unexplained cycle end, which is a failure.
+while [ ! -e "${FM_STOP_FILE:?}" ]; do sleep 0.02; done
+exit 0
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$arm_log" FM_STOP_FILE="$stop" FM_WATCH_REARM_RETRY_BASE_MS=25 FM_WATCH_REARM_RETRY_MAX_MS=25 FM_WATCH_REARM_RETRY_LIMIT=1 node --input-type=module 2>&1 <<'EOF'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+let tool = null;
+const handlers = new Map();
+const deliveries = [];
+const pi = {
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
+  registerCommand() {},
+  registerTool(candidate) {
+    if (candidate.name === "fm_watch_arm_omp") tool = candidate;
+  },
+  sendUserMessage: async (content) => {
+    deliveries.push(content);
+  },
+};
+const armCount = () => {
+  if (!existsSync(process.env.FM_ARM_LOG)) return 0;
+  const body = readFileSync(process.env.FM_ARM_LOG, "utf8").trim();
+  return body ? body.split("\n").length : 0;
+};
+const waitFor = async (description, predicate) => {
+  for (let i = 0; i < 500; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for ${description}`);
+};
+
+// Own the watcher lock so the load and session_start auto-arm gates fire.
+mkdirSync(`${process.env.FM_HOME}/state/.watch.lock`, { recursive: true });
+writeFileSync(
+  `${process.env.FM_HOME}/state/.watch.lock/pid-identity`,
+  `${process.ppid}:omp-session-restart-test\n`,
+);
+
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await waitFor("initial arm", () => armCount() === 1);
+
+// End the cycle with no wake reason: the retry runs into the same stop file and
+// the bounded chain exhausts, which must release the arm child.
+writeFileSync(process.env.FM_STOP_FILE, "stop\n");
+await waitFor("retry exhaustion", () => deliveries.length > 0);
+if (armCount() !== 2) {
+  throw new Error(`bounded retry spawned ${armCount()} arm children instead of 2`);
+}
+
+// A replacement session activation must re-arm with no manual tool call.
+rmSync(process.env.FM_STOP_FILE);
+const sessionStart = handlers.get("session_start");
+if (!sessionStart) throw new Error("no session_start handler registered");
+await sessionStart();
+await waitFor("session_start re-arm", () => armCount() === 3);
+
+const afterRestart = await tool.execute({}, undefined, undefined, {});
+if (!afterRestart.content[0]?.text.includes("already owns an arm child")) {
+  throw new Error(`session_start re-arm lost ownership: ${afterRestart.content[0]?.text}`);
+}
+await handlers.get("session_shutdown")();
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "omp session_start must re-arm after exhausted retries cleared arm state"
+  [ -z "$out" ] || fail "omp session-restart test printed output: $out"
+  pass "omp session_start re-arms after retry exhaustion released the arm child"
+}
+
 # --- Run them ---
 test_omp_error_clears_child
 test_omp_retry_exhaustion_clears_child
@@ -516,6 +697,8 @@ test_omp_liveness_probe_rejects_dead_child
 test_omp_live_child_noop_works
 test_omp_replacement_session_rearms
 test_omp_actionable_closes_restore_successors
+test_omp_started_then_failed_close_retries
+test_omp_session_restart_resets_state
 
 echo ""
 echo "--- Results ---"
