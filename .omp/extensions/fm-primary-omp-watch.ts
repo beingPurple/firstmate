@@ -355,7 +355,7 @@ async function restoreAfterActionableClose(
       if (!(await retireArm(successorChild))) {
         return `${failure}\nwatcher: FAILED - omp extension could not restore watcher continuity because the unready successor arm did not exit within ${armRetireTimeoutMs}ms`;
       }
-      if (attempt < retryLimit) await waitForRetry(attempt + 1);
+      if (attempt < retryLimit) await waitForOwnedRetry(owner, attempt + 1);
     }
     return `${failure}\nwatcher: FAILED - omp extension could not restore watcher continuity after ${retryLimit} retries`;
   } finally {
@@ -388,7 +388,7 @@ async function scheduleRetry(
     );
     return;
   }
-  await scheduleRetry(owner, `retry ${owner.retryFailures}: arm not ready`, predecessorArmPid);
+  return;
 }
 
 // --- Extension entry point ---
@@ -407,7 +407,7 @@ export default function (api: ExtensionAPI) {
   // nor a scheduled retry; the tool is only a repair path.
   function armIfOwned(): void {
     if (!generationIsLive(generation)) return;
-    if (generation.child || generation.retryTimer) return;
+    if (generation.restoring || generation.child || generation.retryTimer) return;
     if (lockOwnership() !== "owned") return;
     startArm(generation);
   }
@@ -450,6 +450,13 @@ export default function (api: ExtensionAPI) {
         return {
           content: [{ type: "text" as const, text: "watcher: not armed - this omp session is shutting down; a replacement session arms itself without a manual call" }],
           details: { ok: false, message: "shutting down" },
+        };
+      }
+
+      if (generation.restoring) {
+        return {
+          content: [{ type: "text" as const, text: `watcher: unchanged - omp extension is restoring watcher continuity; no manual re-arm needed; ${repairOnlyHint}` }],
+          details: { ok: true, message: "restoring" },
         };
       }
 

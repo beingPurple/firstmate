@@ -690,6 +690,179 @@ EOF
   pass "omp session_start re-arms after retry exhaustion released the arm child"
 }
 
+# --- Test 9: an unready retry produces one exhaustion failure ---
+test_omp_unready_retry_exhausts_once() {
+  local repo home plugin arm_log out status
+  repo="$TMP_ROOT/omp-unready-retry-root"
+  home="$TMP_ROOT/omp-unready-retry-home"
+  arm_log="$TMP_ROOT/omp-unready-retry-arms.log"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_omp_watch_extension_fixture "$repo"
+  plugin="$repo/.omp/extensions/fm-primary-omp-watch.ts"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+
+arm_id=1
+if [ -f "${FM_ARM_LOG:?}" ]; then
+  arm_id=$(( $(wc -l < "$FM_ARM_LOG") + 1 ))
+fi
+printf '%s\n' "$arm_id" >> "$FM_ARM_LOG"
+if [ "$arm_id" -eq 1 ]; then
+  printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+  printf 'watcher: FAILED - watcher cycle exited 1 without an actionable reason\n'
+  exit 1
+fi
+trap 'exit 0' TERM INT
+while sleep 1; do :; done
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$arm_log" FM_WATCH_REARM_RETRY_BASE_MS=25 FM_WATCH_REARM_RETRY_MAX_MS=25 FM_PI_ARM_READY_TIMEOUT_MS=25 FM_WATCH_REARM_RETRY_LIMIT=1 node --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+let tool = null;
+const deliveries = [];
+const pi = {
+  on() {},
+  registerCommand() {},
+  registerTool(candidate) {
+    if (candidate.name === "fm_watch_arm_omp") tool = candidate;
+  },
+  sendUserMessage: async (content) => {
+    deliveries.push(content);
+  },
+};
+const armCount = () => {
+  if (!existsSync(process.env.FM_ARM_LOG)) return 0;
+  const body = readFileSync(process.env.FM_ARM_LOG, "utf8").trim();
+  return body ? body.split("\n").length : 0;
+};
+const waitFor = async (description, predicate) => {
+  for (let i = 0; i < 500; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for ${description}`);
+};
+
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await tool.execute({}, undefined, undefined, {});
+await waitFor("retry exhaustion", () => deliveries.length > 0);
+await new Promise((resolve) => setTimeout(resolve, 100));
+if (armCount() !== 2) {
+  throw new Error(`unready retry spawned ${armCount()} arm children instead of 2`);
+}
+if (deliveries.length !== 1) {
+  throw new Error(`unready retry delivered ${deliveries.length} exhaustion failures instead of 1`);
+}
+if (!deliveries[0].includes("retry exhausted")) {
+  throw new Error(`unready retry did not surface exhaustion: ${deliveries[0]}`);
+}
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "omp unready retry must surface one exhaustion failure"
+  [ -z "$out" ] || fail "omp unready-retry test printed output: $out"
+  pass "omp unready retry surfaces one exhaustion failure"
+}
+
+# --- Test 10: restoration backoff owns manual re-arm window ---
+test_omp_restoration_backoff_owns_manual_rearm_window() {
+  local repo home plugin arm_log action retiring stop out status
+  repo="$TMP_ROOT/omp-restoration-backoff-root"
+  home="$TMP_ROOT/omp-restoration-backoff-home"
+  arm_log="$TMP_ROOT/omp-restoration-backoff-arms.log"
+  action="$TMP_ROOT/omp-restoration-backoff.action"
+  retiring="$TMP_ROOT/omp-restoration-backoff.retiring"
+  stop="$TMP_ROOT/omp-restoration-backoff.stop"
+  mkdir -p "$repo/bin" "$home/state" "$home/config"
+  install_omp_watch_extension_fixture "$repo"
+  plugin="$repo/.omp/extensions/fm-primary-omp-watch.ts"
+  cat > "$repo/bin/fm-watch-arm.sh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+
+arm_id=1
+if [ -f "${FM_ARM_LOG:?}" ]; then
+  arm_id=$(( $(wc -l < "$FM_ARM_LOG") + 1 ))
+fi
+printf '%s\n' "$arm_id" >> "$FM_ARM_LOG"
+if [ "$arm_id" -eq 1 ]; then
+  printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+  while [ ! -e "${FM_ACTION_FILE:?}" ]; do sleep 0.01; done
+  printf 'signal: restoration probe\n'
+  exit 0
+fi
+if [ "$arm_id" -eq 2 ]; then
+  trap 'printf "retiring\n" > "${FM_RETIRING_FILE:?}"; exit 0' TERM INT
+  while sleep 1; do :; done
+fi
+printf 'watcher: started pid=%s (beacon fresh)\n' "$$"
+trap 'exit 0' TERM INT
+while [ ! -e "${FM_STOP_FILE:?}" ]; do sleep 0.01; done
+SH
+  chmod +x "$repo/bin/fm-watch-arm.sh"
+  out=$(PLUGIN="$plugin" FM_HOME="$home" FM_ROOT_OVERRIDE="$repo" FM_ARM_LOG="$arm_log" FM_ACTION_FILE="$action" FM_RETIRING_FILE="$retiring" FM_STOP_FILE="$stop" FM_WATCH_REARM_RETRY_BASE_MS=200 FM_WATCH_REARM_RETRY_MAX_MS=200 FM_PI_ARM_READY_TIMEOUT_MS=25 FM_WATCH_REARM_RETRY_LIMIT=1 node --input-type=module 2>&1 <<'EOF'
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+let tool = null;
+const handlers = new Map();
+const deliveries = [];
+const pi = {
+  on(event, handler) {
+    handlers.set(event, handler);
+  },
+  registerCommand() {},
+  registerTool(candidate) {
+    if (candidate.name === "fm_watch_arm_omp") tool = candidate;
+  },
+  sendUserMessage: async (content) => {
+    deliveries.push(content);
+  },
+};
+const armCount = () => {
+  if (!existsSync(process.env.FM_ARM_LOG)) return 0;
+  const body = readFileSync(process.env.FM_ARM_LOG, "utf8").trim();
+  return body ? body.split("\n").length : 0;
+};
+const waitFor = async (description, predicate) => {
+  for (let i = 0; i < 500; i += 1) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`timed out waiting for ${description}`);
+};
+
+writeFileSync(`${process.env.FM_HOME}/state/.lock`, `${process.pid}\n`);
+const mod = await import(pathToFileURL(process.env.PLUGIN).href);
+mod.default(pi);
+await tool.execute({}, undefined, undefined, {});
+await waitFor("initial arm", () => armCount() === 1);
+writeFileSync(process.env.FM_ACTION_FILE, "signal\n");
+await waitFor("unready successor retirement", () => existsSync(process.env.FM_RETIRING_FILE));
+await new Promise((resolve) => setTimeout(resolve, 20));
+const redundant = await tool.execute({}, undefined, undefined, {});
+if (!redundant.content[0]?.text.includes("unchanged")) {
+  throw new Error(`manual re-arm escaped restoration backoff: ${redundant.content[0]?.text}`);
+}
+if (armCount() !== 2) {
+  throw new Error(`manual re-arm spawned ${armCount()} arms during restoration backoff`);
+}
+await waitFor("automatic successor", () => armCount() === 3);
+await waitFor("original follow-up", () => deliveries.length === 1);
+await handlers.get("session_shutdown")();
+EOF
+)
+  status=$?
+  expect_code 0 "$status" "omp restoration backoff must retain manual re-arm ownership"
+  [ -z "$out" ] || fail "omp restoration-backoff test printed output: $out"
+  pass "omp restoration backoff retains manual re-arm ownership"
+}
+
 # --- Run them ---
 test_omp_error_clears_child
 test_omp_retry_exhaustion_clears_child
@@ -699,6 +872,8 @@ test_omp_replacement_session_rearms
 test_omp_actionable_closes_restore_successors
 test_omp_started_then_failed_close_retries
 test_omp_session_restart_resets_state
+test_omp_unready_retry_exhausts_once
+test_omp_restoration_backoff_owns_manual_rearm_window
 
 echo ""
 echo "--- Results ---"

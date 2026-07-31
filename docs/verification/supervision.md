@@ -118,7 +118,7 @@ grok 0.2.103 (89c3d36fb6f1) [stable]
 | Grok | `FM_GROK_LIVE_E2E=1 tests/fm-grok-continuity-live-e2e.test.sh` | Native task completion surfaced the actionable close and the cycle ledger recorded `reason=actionable-signal`. |
 
 The isolated OMP extension fixture ran on 2026-07-31 against OMP 17.0.9 with Node v26.5.0.
-It creates two terminal status signals, observes the successor beacon before each follow-up, requires the second delivery without a manual re-arm, and holds a degraded `started`-then-`FAILED` cycle inside the bounded retry instead of a wake loop.
+It creates two terminal status signals, observes the successor beacon before each follow-up, requires the second delivery without a manual re-arm, holds a degraded `started`-then-`FAILED` cycle inside the bounded retry instead of a wake loop, and proves single failure delivery plus manual-rearm ownership across the unready retry and restoration-backoff boundaries.
 
 ```sh
 tests/fm-omp-watch-extension.test.sh
@@ -133,6 +133,8 @@ ok - omp replacement session re-arms itself and a retired activation stays refus
 ok - omp actionable closes restore verified successors before sequential follow-ups
 ok - omp started-then-FAILED close retries within bounds without a wake loop
 ok - omp session_start re-arms after retry exhaustion released the arm child
+ok - omp unready retry surfaces one exhaustion failure
+ok - omp restoration backoff retains manual re-arm ownership
 
 --- Results ---
 All tests passed.
