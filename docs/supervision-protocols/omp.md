@@ -22,6 +22,9 @@ The watcher extension lives at `.omp/extensions/fm-primary-omp-watch.ts`.
 Both are tracked, project-local `.omp/extensions/*.ts` files loaded via omp's `--extension` / `-e` flag.
 
 ## Verification
+The isolated OMP successor-ordering regression is `tests/fm-omp-watch-extension.test.sh`.
+Its current command and direct output are maintained in [`../verification/supervision.md`](../verification/supervision.md#watcher-continuity).
+
 
 Partially verified live (2026-07-28, omp 17.0.9, herdr backend). Confirmed working:
 
