@@ -63,7 +63,7 @@ Only the watcher process touches `state/.last-watcher-beat`; no helper process c
 
 ## Active limits and verification
 
-The goal is continuity without a Pi or OpenCode model-memory re-arm step.
+The goal is continuity without a Pi, OpenCode, or OMP model-memory re-arm step once a cycle is live; [`supervision-protocols/omp.md`](supervision-protocols/omp.md) owns OMP's remaining model-owned first arm.
 No zero-latency guarantee is claimed because lock verification, watcher startup, and bounded retry delays remain deliberate safety work.
 OpenCode support targets persistent TUI sessions rather than headless `opencode run`.
 Claude depends on the Stop `asyncRewake` rewake, Grok retains native background-completion notifications, and Codex retains bounded foreground checkpoints.
