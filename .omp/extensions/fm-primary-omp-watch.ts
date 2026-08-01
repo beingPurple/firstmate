@@ -130,31 +130,41 @@ function markLoaded(): void {
   }
 }
 
+// bin/fm-watch-arm.sh prints its `watcher: started`/`watcher: attached` banner as
+// soon as the cycle is established, long before the cycle's outcome, so only the
+// wake reason lines it emits at close classify a close as actionable. Anything
+// else — including a started cycle that later reports FAILED — is a failure.
 function actionableLine(output: string): string {
-  return output.split("\n").find((l) => l.startsWith("watcher:")) || "";
+  const lines = output.split(/\r?\n/);
+  return lines.find((line) => /^(signal:|stale:|check:|heartbeat($|:))/.test(line)) || "";
+}
+
+function establishedArm(output: string): boolean {
+  return /^watcher: (?:started|attached)\b/m.test(output);
 }
 
 function classifyClose(stdout: string, stderr: string, code: number | null, signal: NodeJS.Signals | null): CloseClassification {
-  const line = actionableLine(stdout);
-  if (line && line.includes("FAILED")) {
-    return { kind: "failure", message: line };
-  }
-  if (line) {
-    return { kind: "actionable", message: line };
-  }
+  const combined = `${stdout}\n${stderr}`.trim();
+  const reason = actionableLine(combined);
+  if (reason) return { kind: "actionable", message: reason };
+  const failed = combined.split(/\r?\n/).find((line) => /^watcher: FAILED/.test(line));
+  if (failed) return { kind: "failure", message: failed };
   if (signal) {
-    return { kind: "failure", message: `watcher arm killed by signal ${signal}` };
+    return {
+      kind: "failure",
+      message: `watcher: FAILED - omp extension arm child ended from ${signal}${combined ? `\n${combined}` : ""}`,
+    };
   }
   if (code !== null && code !== 0) {
-    return { kind: "failure", message: `watcher arm exited ${code}: ${stderr.slice(0, 200)}` };
+    return {
+      kind: "failure",
+      message: `watcher: FAILED - fm-watch-arm.sh exited ${code}${combined ? `\n${combined}` : ""}`,
+    };
   }
-  if (stderr.trim()) {
-    return { kind: "failure", message: `watcher arm stderr: ${stderr.slice(0, 200)}` };
-  }
-  if (stdout.trim()) {
-    return { kind: "actionable", message: stdout.trim().split("\n")[0] };
-  }
-  return { kind: "failure", message: "watcher arm produced no output" };
+  return {
+    kind: "failure",
+    message: "watcher: FAILED - omp extension arm cycle ended without an actionable reason",
+  };
 }
 
 function ensureLine(content: string): string {
@@ -171,65 +181,102 @@ function startArm(
   const armChild = spawn(armScript, args, {
     cwd: fmRoot,
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, FM_HOME: fmHome, FM_ROOT_OVERRIDE: fmRoot },
+    env: {
+      ...process.env,
+      FM_HOME: fmHome,
+      FM_ROOT_OVERRIDE: fmRoot,
+      FM_WATCH_PREDECESSOR_ARM_PID: predecessorPid ?? "",
+    },
   });
   owner.child = armChild;
 
   let stdout = "";
   let stderr = "";
   let settled = false;
-  armChild.stdout?.on("data", (d: Buffer) => { stdout += d.toString(); });
-  armChild.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); });
+  let readinessSettled = false;
+  let resolveReadiness: (ready: boolean) => void = () => {};
+  let resolveClose: () => void = () => {};
+  const readiness = new Promise<boolean>((resolveReady) => { resolveReadiness = resolveReady; });
+  const close = new Promise<void>((resolveClosed) => { resolveClose = resolveClosed; });
+  armReadiness.set(armChild, readiness);
+  armClose.set(armChild, close);
 
+  const settleReadiness = (ready: boolean): void => {
+    if (readinessSettled) return;
+    readinessSettled = true;
+    resolveReadiness(ready);
+  };
+  const observeEstablishedArm = (): void => {
+    if (establishedArm(`${stdout}\n${stderr}`)) settleReadiness(true);
+  };
   const releaseChild = (): void => {
     if (owner.child === armChild) owner.child = null;
   };
 
-  const readiness = new Promise<boolean>((resolveReady) => {
-    const onLine = (chunk: string) => {
-      const line = actionableLine(chunk);
-      if (line && !line.includes("FAILED")) {
-        resolveReady(true);
-        armChild.stdout?.removeListener("data", onData);
-      }
-    };
-    const onData = (d: Buffer) => { onLine(d.toString()); };
-    armChild.stdout?.on("data", onData);
-  });
+  armChild.stdout?.on("data", (d: Buffer) => { stdout += d.toString(); observeEstablishedArm(); });
+  armChild.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); observeEstablishedArm(); });
 
-  armReadiness.set(armChild, readiness);
-
-  const close = new Promise<void>((resolveClose) => {
-    armChild.on("close", (closeCode, closeSignal) => {
-      if (settled) return;
-      settled = true;
-      const result = classifyClose(stdout, stderr, closeCode, closeSignal);
-      if (owner.child === armChild && generationIsLive(owner)) {
-        if (result.kind === "actionable") {
-          void sendWake(result.message);
-        } else {
-          void scheduleRetry(owner, result.message, armChild.pid ? String(armChild.pid) : undefined);
-        }
+  armChild.on("close", (closeCode, closeSignal) => {
+    if (settled) return;
+    settled = true;
+    resolveClose();
+    settleReadiness(false);
+    const result = classifyClose(stdout, stderr, closeCode, closeSignal);
+    const predecessorArmPid = armChild.pid ? String(armChild.pid) : "";
+    const ownsClosingArm = owner.child === armChild && generationIsLive(owner);
+    releaseChild();
+    if (!ownsClosingArm) return;
+    if (result.kind === "actionable") {
+      owner.retryFailures = 0;
+      // An in-flight restoration already owns the single successor chain, so the
+      // reason is delivered without starting a competing one.
+      if (owner.restoring) {
+        surfaceFailure(result.message);
+        return;
       }
-      releaseChild();
-      resolveClose();
-    });
+      void (async () => {
+        const restorationFailure = await restoreAfterActionableClose(owner, predecessorArmPid);
+        if (!generationIsLive(owner)) return;
+        const message = restorationFailure
+          ? `${result.message}\n\n${restorationFailure}`
+          : result.message;
+        await sendWake(message);
+      })().catch(() => {
+        // Delivery errors never block continuity restoration.
+      });
+      return;
+    }
+    if (owner.restoring) return;
+    void scheduleRetry(owner, result.message, predecessorArmPid);
   });
 
   armChild.on("error", (err) => {
     if (settled) return;
     settled = true;
+    resolveClose();
+    settleReadiness(false);
+    const failedArmPid = armChild.pid ? String(armChild.pid) : undefined;
+    const ownsFailedArm = owner.child === armChild && generationIsLive(owner);
     releaseChild();
-    if (!generationIsLive(owner)) return;
+    if (!ownsFailedArm) return;
+    if (owner.restoring) return;
     void scheduleRetry(
       owner,
       `watcher: FAILED - omp extension arm child failed: ${err.message}`,
-      armChild.pid ? String(armChild.pid) : undefined,
+      failedArmPid,
     );
   });
 
-  armClose.set(armChild, close);
   return { child: armChild, readiness, close };
+}
+
+// Entry points that begin a new arm chain — automatic arming and the repair tool
+// — get the full retry budget. Only scheduleRetry() and
+// restoreAfterActionableClose() continue an existing chain's budget, so a chain
+// that exhausted its retries never leaves the next chain pre-exhausted.
+function startFreshArm(owner: SessionGeneration): void {
+  owner.retryFailures = 0;
+  startArm(owner);
 }
 
 async function sendWake(message: string): Promise<void> {
@@ -250,10 +297,17 @@ function retryDelay(attempt: number): number {
   return Math.min(retryMaxMs, retryBaseMs * 2 ** Math.max(0, attempt - 1));
 }
 
-function waitForRetry(attempt: number): Promise<void> {
+// The pending retry is recorded on the generation so the single-flight guards in
+// armIfOwned() and the tool see the window between a failed close and its
+// replacement arm, instead of treating it as an unowned session.
+function waitForOwnedRetry(owner: SessionGeneration, attempt: number): Promise<void> {
   return new Promise((resolveRetry) => {
-    const timer = setTimeout(resolveRetry, retryDelay(attempt));
+    const timer = setTimeout(() => {
+      if (owner.retryTimer === timer) owner.retryTimer = null;
+      resolveRetry();
+    }, retryDelay(attempt));
     timer.unref();
+    owner.retryTimer = timer;
   });
 }
 
@@ -299,10 +353,13 @@ async function restoreAfterActionableClose(
       const successorChild = replacement.child;
       const ready = await waitForReadiness(successorChild);
       if (ready && owner.child === successorChild) return "";
-      failure = `successor arm attempt ${attempt + 1}/${retryLimit + 1}: not ready within ${armReadyTimeoutMs}ms`;
-      if (attempt < retryLimit) await waitForRetry(attempt + 1);
+      failure = `watcher: FAILED - omp extension could not verify a ready successor watcher within ${armReadyTimeoutMs}ms (attempt ${attempt + 1}/${retryLimit + 1})`;
+      if (!(await retireArm(successorChild))) {
+        return `${failure}\nwatcher: FAILED - omp extension could not restore watcher continuity because the unready successor arm did not exit within ${armRetireTimeoutMs}ms`;
+      }
+      if (attempt < retryLimit) await waitForOwnedRetry(owner, attempt + 1);
     }
-    return failure;
+    return `${failure}\nwatcher: FAILED - omp extension could not restore watcher continuity after ${retryLimit} retries`;
   } finally {
     owner.restoring = false;
   }
@@ -314,19 +371,22 @@ async function scheduleRetry(
   predecessorArmPid?: string,
 ): Promise<void> {
   if (!generationIsLive(owner)) return;
+  if (owner.child || owner.retryTimer) return;
   owner.retryFailures += 1;
   if (owner.retryFailures > retryLimit) {
-    owner.child = null;
     surfaceFailure(`watcher arm retry exhausted after ${owner.retryFailures} failures: ${message}`);
     return;
   }
-  await waitForRetry(owner.retryFailures);
+  await waitForOwnedRetry(owner, owner.retryFailures);
   if (!generationIsLive(owner)) return;
   const replacement = startArm(owner, predecessorArmPid);
   if (!replacement) return;
   const ready = await waitForReadiness(replacement.child);
-  if (!ready && owner.child === replacement.child) {
-    await scheduleRetry(owner, `retry ${owner.retryFailures}: arm not ready`, predecessorArmPid);
+  if (ready || owner.child !== replacement.child) return;
+  if (!(await retireArm(replacement.child))) {
+    surfaceFailure(
+      `watcher: FAILED - omp extension could not retire an unready retry arm within ${armRetireTimeoutMs}ms`,
+    );
   }
 }
 
@@ -346,9 +406,9 @@ export default function (api: ExtensionAPI) {
   // nor a scheduled retry; the tool is only a repair path.
   function armIfOwned(): void {
     if (!generationIsLive(generation)) return;
-    if (generation.child || generation.retryTimer) return;
+    if (generation.restoring || generation.child || generation.retryTimer) return;
     if (lockOwnership() !== "owned") return;
-    startArm(generation);
+    startFreshArm(generation);
   }
 
   const cleanupOnProcessExit = () => {
@@ -392,6 +452,13 @@ export default function (api: ExtensionAPI) {
         };
       }
 
+      if (generation.restoring) {
+        return {
+          content: [{ type: "text" as const, text: `watcher: unchanged - omp extension is restoring watcher continuity; no manual re-arm needed; ${repairOnlyHint}` }],
+          details: { ok: true, message: "restoring" },
+        };
+      }
+
       if (generation.child) {
         if (!generation.child.killed && generation.child.pid && pidAlive(String(generation.child.pid))) {
           return {
@@ -409,8 +476,7 @@ export default function (api: ExtensionAPI) {
         };
       }
 
-      generation.retryFailures = 0;
-      startArm(generation);
+      startFreshArm(generation);
 
       return {
         content: [{ type: "text" as const, text: "watcher: started - omp extension arm child spawned; watcher cycle is live" }],
