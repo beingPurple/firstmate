@@ -681,6 +681,19 @@ const afterRestart = await tool.execute({}, undefined, undefined, {});
 if (!afterRestart.content[0]?.text.includes("already owns an arm child")) {
   throw new Error(`session_start re-arm lost ownership: ${afterRestart.content[0]?.text}`);
 }
+
+// The re-armed generation starts a new chain, so it must get the whole retry
+// budget again instead of inheriting the exhausted one: one more unexplained
+// close has to buy one more bounded retry before it exhausts.
+writeFileSync(process.env.FM_STOP_FILE, "stop\n");
+await waitFor("re-armed chain exhaustion", () => deliveries.length > 1);
+await new Promise((resolve) => setTimeout(resolve, 100));
+if (armCount() !== 4) {
+  throw new Error(`re-armed chain spawned ${armCount()} arm children instead of 4`);
+}
+if (!deliveries[1].includes("retry exhausted after 2 failures")) {
+  throw new Error(`re-armed chain did not restart its retry budget: ${deliveries[1]}`);
+}
 await handlers.get("session_shutdown")();
 EOF
 )

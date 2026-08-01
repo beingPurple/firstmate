@@ -270,6 +270,15 @@ function startArm(
   return { child: armChild, readiness, close };
 }
 
+// Entry points that begin a new arm chain — automatic arming and the repair tool
+// — get the full retry budget. Only scheduleRetry() and
+// restoreAfterActionableClose() continue an existing chain's budget, so a chain
+// that exhausted its retries never leaves the next chain pre-exhausted.
+function startFreshArm(owner: SessionGeneration): void {
+  owner.retryFailures = 0;
+  startArm(owner);
+}
+
 async function sendWake(message: string): Promise<void> {
   const content = encodeFirstmateOperationalInput(
     "watcher",
@@ -286,13 +295,6 @@ function surfaceFailure(message: string): void {
 
 function retryDelay(attempt: number): number {
   return Math.min(retryMaxMs, retryBaseMs * 2 ** Math.max(0, attempt - 1));
-}
-
-function waitForRetry(attempt: number): Promise<void> {
-  return new Promise((resolveRetry) => {
-    const timer = setTimeout(resolveRetry, retryDelay(attempt));
-    timer.unref();
-  });
 }
 
 // The pending retry is recorded on the generation so the single-flight guards in
@@ -372,7 +374,6 @@ async function scheduleRetry(
   if (owner.child || owner.retryTimer) return;
   owner.retryFailures += 1;
   if (owner.retryFailures > retryLimit) {
-    owner.child = null;
     surfaceFailure(`watcher arm retry exhausted after ${owner.retryFailures} failures: ${message}`);
     return;
   }
@@ -386,9 +387,7 @@ async function scheduleRetry(
     surfaceFailure(
       `watcher: FAILED - omp extension could not retire an unready retry arm within ${armRetireTimeoutMs}ms`,
     );
-    return;
   }
-  return;
 }
 
 // --- Extension entry point ---
@@ -409,7 +408,7 @@ export default function (api: ExtensionAPI) {
     if (!generationIsLive(generation)) return;
     if (generation.restoring || generation.child || generation.retryTimer) return;
     if (lockOwnership() !== "owned") return;
-    startArm(generation);
+    startFreshArm(generation);
   }
 
   const cleanupOnProcessExit = () => {
@@ -477,8 +476,7 @@ export default function (api: ExtensionAPI) {
         };
       }
 
-      generation.retryFailures = 0;
-      startArm(generation);
+      startFreshArm(generation);
 
       return {
         content: [{ type: "text" as const, text: "watcher: started - omp extension arm child spawned; watcher cycle is live" }],
