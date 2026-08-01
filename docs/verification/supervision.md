@@ -117,8 +117,8 @@ grok 0.2.103 (89c3d36fb6f1) [stable]
 | Pi | `FM_PI_LIVE_E2E=1 tests/fm-pi-primary-live-e2e.test.sh` | One initial tool call led to extension-owned successors and clean child retirement on exit. |
 | Grok | `FM_GROK_LIVE_E2E=1 tests/fm-grok-continuity-live-e2e.test.sh` | Native task completion surfaced the actionable close and the cycle ledger recorded `reason=actionable-signal`. |
 
-The isolated OMP extension fixture ran on 2026-07-31 against OMP 17.0.9 with Node v26.5.0.
-It creates two terminal status signals, observes the successor beacon before each follow-up, requires the second delivery without a manual re-arm, holds a degraded `started`-then-`FAILED` cycle inside the bounded retry instead of a wake loop, and proves single failure delivery plus manual-rearm ownership across the unready retry and restoration-backoff boundaries.
+The isolated OMP extension fixture ran on 2026-08-01 against OMP 17.0.9 with Node v26.5.0.
+It creates two terminal status signals, observes the successor beacon before each follow-up, requires the second delivery without a manual re-arm, holds a degraded `started`-then-`FAILED` cycle inside the bounded retry instead of a wake loop, proves single failure delivery plus manual-rearm ownership across the unready retry and restoration-backoff boundaries, and requires a re-armed chain to get the whole retry budget again rather than inheriting an exhausted one.
 
 ```sh
 tests/fm-omp-watch-extension.test.sh
